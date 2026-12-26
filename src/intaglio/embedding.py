@@ -372,6 +372,7 @@ class IntaglioEmbedding:
     count_disp_slope: float = 0.0
     opk_W: Optional[np.ndarray] = None  # (n_input_leaves, 2*K*) compact O(P x D) projection
     opk_b: Optional[np.ndarray] = None  # (2*K*,) float64 reference projection offset
+    backend: str = "cpu"                # active compute backend used ("cpu" or "cuda")
 
     @property
     def rank(self) -> int:
@@ -519,6 +520,7 @@ class IntaglioEmbedding:
             count_disp_slope=np.array([self.count_disp_slope], dtype=np.float64),
             has_opk=np.array([1 if has_opk else 0], dtype=np.int8),
             opk_b=self.opk_b.astype(np.float64) if has_opk else np.zeros(0, dtype=np.float64),
+            backend=np.array([str(self.backend)], dtype=str),
         )
         if has_opk:
             W32 = np.asarray(self.opk_W, dtype=np.float32)
@@ -579,6 +581,7 @@ class IntaglioEmbedding:
                 count_disp_slope=float(d["count_disp_slope"][0]) if "count_disp_slope" in d else 0.0,
                 opk_W=opk_W,
                 opk_b=d["opk_b"] if has_opk else None,
+                backend=str(d["backend"][0]) if "backend" in d else "cpu",
             )
 
 
@@ -610,6 +613,10 @@ def fit_embedding(
         X_csr = X_csr.copy()
         X_csr.eliminate_zeros()
     if X_csr.nnz == 0 or n_cells < 2 or n_input_leaves < 2:
+        if dev == "cuda":
+            from ._cuda_backend import _import_cupy
+            if _import_cupy() is None:
+                raise RuntimeError("device='cuda' requested, but CuPy / a CUDA GPU is not available.")
         doublet_z = _compute_diploid_collision_score(dataset.cell_collisions, dataset.cell_nfrag)
         return IntaglioEmbedding(
             embedding=np.zeros((n_cells, 0), dtype=np.float32),
@@ -773,4 +780,5 @@ def fit_embedding(
         count_disp_slope=float(getattr(dataset, "count_disp_slope", 0.0)),
         opk_W=opk_W,
         opk_b=opk_b,
+        backend=str(info.get("backend", "cpu")),
     )

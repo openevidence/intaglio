@@ -1,22 +1,18 @@
-// INTAGLIO v0.14.8 — Optional CUDA Bit-Packed Spectral & OPK Kernels (int64_t CSR pointers, --fmad=false).
-// Compiled lazily at runtime via CuPy RawModule when a CUDA GPU is present; zero build-time nvcc dependency.
-// Compile macros: AX/AY in {unsigned int, unsigned long long}, BX/BY = bit width of col/row index.
+// INTAGLIO v0.14.9 - Optional CuPy/NVRTC CUDA Kernels (int64_t CSR/CSC pointers, --fmad=false).
 using I = int;
 using L = long long;
-using U = unsigned long long;
 using V = unsigned int;
+using U = unsigned long long;
 
 template<class Word, int Bits>
 struct Codec {
     using T = Word;
-    static constexpr int S = 8 * sizeof(T) - 4;
-    static constexpr T MASK = (T(1) << Bits) - 1;
-    static constexpr T KEEP = (T(1) << S) - 1;
-    __device__ static I index(T x) { return I(x & MASK); }
-    __device__ static V count(T x) { return 1u + V((x & KEEP) >> Bits); }
-    __device__ static V stamp(T x) { return V(x >> S); }
-    __device__ static T zip(I j, V x, V q = 0) { return T(j) | (T(x - 1u) << Bits) | (T(q) << S); }
-    __device__ static T set(T x, V q) { return (x & KEEP) | (T(q) << S); }
+    static constexpr Word MASK = (Word(1) << Bits) - Word(1);
+    static __device__ __forceinline__ I index(Word w) { return I(w & MASK); }
+    static __device__ __forceinline__ V count(Word w) { return V((w >> Bits) & Word(0x00ffffffu)) + 1u; }
+    static __device__ __forceinline__ Word zip(I i, V c) {
+        return Word(V(i)) | (Word(c - 1u) << Bits);
+    }
 };
 
 using A = Codec<AX, BX>;
@@ -24,30 +20,15 @@ using B = Codec<AY, BY>;
 using R = typename A::T;
 using C = typename B::T;
 
-constexpr U H1 = 0x9E3779B97F4A7C15ULL;
-constexpr U H2 = 0xBF58476D1CE4E5B9ULL;
-constexpr U H3 = 0x94D049BB133111EBULL;
-
-__device__ inline U mix64(U x) {
-    x = (x ^ (x >> 30)) * H2;
-    x = (x ^ (x >> 27)) * H3;
-    return x ^ (x >> 31);
+static __device__ __forceinline__ float unit_val(V count, double inv_depth) {
+    return float(double(count) * inv_depth);
 }
 
-__device__ inline float unit_val(V x, double t) { return float(double(x) * t); }
-__device__ inline float weight_val(V x, double t, float a, float b) { return unit_val(x, t) * (a * b); }
-
-__device__ inline V mask4(U h, I j, const I *g, const U *seeds) {
-    V s = 0;
-    #pragma unroll
-    for (I u = 0; u < 4; ++u) {
-        U z = h ^ (U(g[4LL * j + u]) * H2) ^ ((seeds[u] * H1) ^ H2);
-        s |= V(mix64(z) & 1ULL) << u;
-    }
-    return s;
+static __device__ __forceinline__ float weight_val(V count, double inv_depth, float row_w, float col_w) {
+    return unit_val(count, inv_depth) * (row_w * col_w);
 }
 
-// ---- Tape encode, content hash, sign stamping, and slab transpose ----
+// ---- Tape encode & parallel 32-row-bitmap CSC transpose (int64_t pointers) ----
 extern "C" __global__ void encode(
     I n, I p, L shift, const L *rp, const I *ix, const float *x, R *y, I *df, U *bad
 ) {
@@ -63,48 +44,12 @@ extern "C" __global__ void encode(
             continue;
         }
         R a = A::zip(j, V(v));
-        if (A::index(a) != j || A::count(a) != V(v) || A::stamp(a) != 0) {
+        if (A::index(a) != j || A::count(a) != V(v)) {
             atomicAdd(bad, 1ULL);
             continue;
         }
         y[q] = a;
         atomicAdd(&df[j], 1);
-    }
-}
-
-extern "C" __global__ void key(I n, const L *r, const R *v, const double *d, const I *rank, U *out) {
-    I i = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
-    if (i >= n) return;
-    I lane = threadIdx.x % 32;
-    U z = 0;
-    for (L q = r[i] + lane; q < r[i + 1]; q += 32) {
-        R u = v[q];
-        I j = A::index(u);
-        float f = unit_val(A::count(u), d[i]);
-        U h = (U(rank[j]) * H1) ^ (U(nearbyint(double(f) * 1024.0)) * H2);
-        z += (h ^ (h >> 30)) * H3;
-    }
-    for (I u = 16; u > 0; u /= 2) z += __shfl_down_sync(0xffffffff, z, u);
-    if (!lane) out[i] = mix64(z ^ (U(r[i + 1] - r[i]) * H1));
-}
-
-extern "C" __global__ void stamp(I n, const L *r, R *v, const U *h, const I *g, const U *seeds) {
-    I i = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
-    if (i >= n) return;
-    I lane = threadIdx.x % 32;
-    for (L q = r[i] + lane; q < r[i + 1]; q += 32) {
-        R u = v[q];
-        v[q] = A::set(u, mask4(h[i], A::index(u), g, seeds));
-    }
-}
-
-extern "C" __global__ void restamp(I p, const L *r, C *v, const U *h, const I *g, const U *seeds) {
-    I j = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
-    if (j >= p) return;
-    I lane = threadIdx.x % 32;
-    for (L q = r[j] + lane; q < r[j + 1]; q += 32) {
-        C z = v[q];
-        v[q] = B::set(z, mask4(h[B::index(z)], j, g, seeds));
     }
 }
 
@@ -139,12 +84,42 @@ extern "C" __global__ void populate(I n, I p, I start, const L *r, const R *v, c
         R u = v[q];
         L h = off + A::index(u);
         L t = positions[h] + __popc(maps[h] & below);
-        y[t] = B::zip(start + k, A::count(u), A::stamp(u));
+        y[t] = B::zip(start + k, A::count(u));
     }
 }
 
-// ---- SpMM (k=1, k=4 signed, k=8) & slab unpack ----
-template<class Codec, bool Rev, int D, bool Signed>
+// ---- Exact sparse column-pair dot products <C[fu], C[fv]> for deterministic Block-QVE ----
+extern "C" __global__ void block_pair_dots(
+    L n_pairs, const I *pair_u, const I *pair_v,
+    const L *cp, const C *tape, const double *depth,
+    const float *a, const float *b, double *out_dots
+) {
+    L tid = L(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= n_pairs) return;
+    I fu = pair_u[tid], fv = pair_v[tid];
+    L pa = cp[fu], a1 = cp[fu + 1];
+    L pb = cp[fv], b1 = cp[fv + 1];
+    float bu = b[fu], bv = b[fv];
+    double dot = 0.0;
+    while (pa < a1 && pb < b1) {
+        C wa = tape[pa], wb = tape[pb];
+        I ia = B::index(wa), ib = B::index(wb);
+        if (ia == ib) {
+            double xa = double(weight_val(B::count(wa), depth[ia], a[ia], bu));
+            double xb = double(weight_val(B::count(wb), depth[ib], a[ib], bv));
+            dot += xa * xb;
+            ++pa; ++pb;
+        } else if (ia < ib) {
+            ++pa;
+        } else {
+            ++pb;
+        }
+    }
+    out_dots[tid] = dot;
+}
+
+// ---- SpMM (k=1, k=8) & slab unpack ----
+template<class Codec, bool Rev, int D>
 __device__ void multiply_impl(
     I n, const L *ptr, const typename Codec::T *tape, const double *depth,
     const float *a, const float *b, const double *x, double *y
@@ -162,7 +137,7 @@ __device__ void multiply_impl(
         const double *v = x + L(D) * j;
         #pragma unroll
         for (I s = 0; s < D; ++s) {
-            u[s] += (Signed && ((Codec::stamp(w) >> s) & 1u) ? -q : q) * v[s];
+            u[s] += q * v[s];
         }
     }
     #pragma unroll
@@ -176,16 +151,14 @@ __device__ void multiply_impl(
     }
 }
 
-#define DECL_MUL(name, CD, Rev, D, Signed) \
+#define DECL_MUL(name, CD, Rev, D) \
 extern "C" __global__ void name(I n, const L *ptr, const typename CD::T *tape, const double *depth, const float *a, const float *b, const double *x, double *y) { \
-    multiply_impl<CD, Rev, D, Signed>(n, ptr, tape, depth, a, b, x, y); \
+    multiply_impl<CD, Rev, D>(n, ptr, tape, depth, a, b, x, y); \
 }
-DECL_MUL(left1, A, false, 1, false)
-DECL_MUL(right1, B, true, 1, false)
-DECL_MUL(left4, A, false, 4, true)
-DECL_MUL(right4, B, true, 4, true)
-DECL_MUL(left8, A, false, 8, false)
-DECL_MUL(right8, B, true, 8, false)
+DECL_MUL(left1, A, false, 1)
+DECL_MUL(right1, B, true, 1)
+DECL_MUL(left8, A, false, 8)
+DECL_MUL(right8, B, true, 8)
 
 template<class Codec, bool Rev>
 __device__ void unpack_impl(
@@ -217,12 +190,12 @@ extern "C" __global__ void extract_B(I nr, const L *r, const C *y, const double 
 // ---- Moments, row sums, dense projections & grouped matmul ----
 struct PosSum {
     double sum, err;
-    __device__ void add(double x) {
-        double q = sum + x;
-        err += (sum >= x) ? ((sum - q) + x) : ((x - q) + sum);
-        sum = q;
+    __device__ __forceinline__ void add(double x) {
+        double t = sum + x;
+        err += (fabs(sum) >= fabs(x)) ? ((sum - t) + x) : ((x - t) + sum);
+        sum = t;
     }
-    __device__ double val() const { return sum + err; }
+    __device__ __forceinline__ double val() const { return sum + err; }
 };
 
 template<class Code, bool Rev>
@@ -230,9 +203,8 @@ struct EncodedOps {
     const L *r;
     const typename Code::T *x;
     const double *rat;
-    const float *a;
-    const float *b;
-    __device__ double load(I i, L k, I &j) const {
+    const float *a, *b;
+    __device__ __forceinline__ double load(I i, L k, I &j) const {
         auto y = x[k];
         j = Code::index(y);
         I h = Rev ? j : i;
@@ -260,7 +232,7 @@ struct EncodedOps {
         m4[i] = h;
         if (pairs) {
             double v = 2.0 * Bacc.val();
-            pairs[i] = ((count >= 2) == (v > 0.0) && (count > 0) == (z > 0.0)) ? v : -1.0;
+            pairs[i] = (isfinite(z + v) && (count >= 2) == (v > 0.0) && (count > 0) == (z > 0.0)) ? v : -1.0;
         }
     }
     __device__ void sums(I n, const double *col, double *u, double *v) const {
@@ -281,16 +253,16 @@ struct EncodedOps {
         if (!lane) { u[i] = z; v[i] = h; }
     }
     __device__ void scaled(I n, I w, const double *Y, double *O) const {
-        I i = blockIdx.x * blockDim.y + threadIdx.y;
-        I t = blockIdx.y * blockDim.x + threadIdx.x;
+        L i = L(blockIdx.x) * blockDim.y + threadIdx.y;
+        L t = L(blockIdx.y) * blockDim.x + threadIdx.x;
         if (i >= n || t >= w) return;
         double z = 0.0;
         for (L k = r[i]; k < r[i + 1]; ++k) {
             I j = 0;
-            double v = load(i, k, j);
+            double v = load(I(i), k, j);
             z += v * Y[L(j) * w + t];
         }
-        O[L(i) * w + t] = z;
+        O[i * w + t] = z;
     }
     __device__ void grouped(I n, I w, const I *g, const double *v, double *y) const {
         L iz = L(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -322,41 +294,40 @@ extern "C" __global__ void opk_load(
     I q = blockIdx.y * 32 + (threadIdx.x % 32);
     if (i >= m || q >= d) return;
     double a = 0.0, h = 0.0, z = 0.0;
-    L beg = ptr[i], end = ptr[i + 1];
-    for (L k = beg; k < end; ++k) {
-        auto y = rec[k];
-        I row = B::index(y);
-        double r = double(B::count(y)) * inv[row];
-        z += r * Z[L(row) * d + q];
-        if (q == 0) {
-            a += r;
-            h += r * r;
-            if (b > 1) batch[L(ids[row]) * m + i] += r;
+    L p0 = ptr[i], p1 = ptr[i + 1];
+    for (L k = p0; k < p1; ++k) {
+        C w = rec[k];
+        I r = B::index(w);
+        double v = double(B::count(w)) * inv[r];
+        z += v * Z[L(r) * d + q];
+        if (!q) {
+            a += v;
+            h += v * v;
+            if (b > 1) batch[L(ids[r]) * m + i] += v;
         }
     }
-    if (q == 0) {
+    W[L(i) * d + q] = z;
+    if (!q) {
         sum[i] = a;
         sq[i] = h;
-        nnz[i] = end - beg;
+        nnz[i] = p1 - p0;
     }
-    W[L(i) * d + q] = z;
 }
 
 extern "C" __global__ void opk_predict(
-    I m, I d, const L *ptr, const R *rec, const double *inv, const double *W,
-    const double *mean, const double *scale, const double *Z, double *out
+    I n, I d, const L *ptr, const R *rec, const double *inv,
+    const double *W, const double *mean, const double *scale, const double *Z, double *out
 ) {
     I i = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     I q = blockIdx.y * 32 + (threadIdx.x % 32);
-    if (i >= m || q >= d) return;
-    double a = 0.0, h = 0.0, u = inv[i];
-    L beg = ptr[i], end = ptr[i + 1];
-    for (L k = beg; k < end; ++k) {
-        auto y = rec[k];
-        I col = A::index(y);
-        double r = double(A::count(y)) * u;
-        a += r * W[L(col) * d + q];
-        h += r * r * scale[col];
+    if (i >= n || q >= d) return;
+    double a = 0.0, s = 0.0, r_inv = inv[i];
+    for (L k = ptr[i]; k < ptr[i + 1]; ++k) {
+        R w = rec[k];
+        I j = A::index(w);
+        double v = double(A::count(w)) * r_inv;
+        a += v * W[L(j) * d + q];
+        s += v * v * scale[j];
     }
-    out[L(i) * d + q] = (a - mean[q]) - h * Z[L(i) * d + q];
+    out[L(i) * d + q] = (a - mean[q]) - s * Z[L(i) * d + q];
 }

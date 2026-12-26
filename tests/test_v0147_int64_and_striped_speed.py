@@ -73,11 +73,23 @@ def test_int64_indptr_above_2_31_sparse_mmap_stress(tmp_path):
     lib.intaglio_aj2_content(n, rp.ctypes.data, idx_mm.ctypes.data, val_mm.ctypes.data, rank_arr.ctypes.data, ch_out.ctypes.data)
     assert ch_out[1] != ch_out[0]
 
-    # 4. intaglio_aj2_draw (reads val_mm[OFFSET_HI..] -> writes out_mm[OFFSET_HI..])
-    keys = np.arange(1, p + 1, dtype=np.uint64) * 17
-    blks = np.arange(n, dtype=np.int32)
-    lib.intaglio_aj2_draw(n, rp.ctypes.data, idx_mm.ctypes.data, val_mm.ctypes.data, keys.ctypes.data, blks.ctypes.data, 42, out_mm.ctypes.data)
-    np.testing.assert_array_equal(np.abs(out_mm[OFFSET_HI : OFFSET_HI + N_ACTIVE]), active_val)
+    # 4. intaglio_aj2_block_eigs at real >2^31 int64_t offset (OFFSET_HI = 2.20B)
+    blk_ptr = np.array([0, 2, 3, 4], dtype=np.int32)
+    feat_idx = np.array([0, 1, 2, 3], dtype=np.int32)
+    H_d = np.zeros((n, 1), dtype=np.float64)
+    atoms_d = np.array([1.0, 2.0, 3.0, 0.0], dtype=np.float64)
+    dp_d = np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float64)
+    out_ev = np.empty(n, dtype=np.float64)
+    lo_d = np.zeros(3, dtype=np.int64)
+    lm_d = np.zeros(1, dtype=np.float64)
+    rc_be = int(lib.intaglio_aj2_block_eigs(
+        3, 1, 32, blk_ptr.ctypes.data, feat_idx.ctypes.data,
+        rp.ctypes.data, idx_mm.ctypes.data, val_mm.ctypes.data,
+        H_d.ctypes.data, H_d.ctypes.data, H_d.ctypes.data,
+        atoms_d.ctypes.data, dp_d.ctypes.data, out_ev.ctypes.data,
+        lo_d.ctypes.data, lm_d.ctypes.data,
+    ))
+    assert rc_be == 0 and np.all(np.isfinite(out_ev))
 
     # 5. intaglio_aj2_multiply
     A_rhs = np.arange(p * 2, dtype=np.float64).reshape(p, 2) + 1.0

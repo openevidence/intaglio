@@ -239,19 +239,18 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.intaglio_bh_and_grenander_f32.restype = ctypes.c_int32
 
-    if hasattr(lib, "intaglio_aj2_draw"):
+    if hasattr(lib, "intaglio_aj2_block_eigs"):
         vp = ctypes.c_void_p
         ci = ctypes.c_int32
         cl = ctypes.c_int64
         cd = ctypes.c_double
-        cu = ctypes.c_uint64
         _aj2_map = [
-            ("intaglio_aj2_draw", [ci, vp, vp, vp, vp, vp, cu, vp], None),
             ("intaglio_aj2_content", [ci, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_odds", [ci, cd, vp, vp], None),
             ("intaglio_aj2_poisson", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_transfer", [ci, ci, ci, ci, vp, vp, vp, vp, vp], None),
-            ("intaglio_aj2_translated", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_block_eigs", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_block_eigs_from_dots", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
             ("intaglio_aj2_bp_pairs", [ci, vp, vp, vp, vp], ci),
             ("intaglio_aj2_factors", [ci, ci, vp, vp, vp, vp, vp, vp], ci),
             ("intaglio_aj2_units", [ci, vp, vp], None),

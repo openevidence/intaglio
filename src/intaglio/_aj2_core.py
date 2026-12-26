@@ -74,9 +74,9 @@ def _subtract_Q(Q: np.ndarray, Z: np.ndarray) -> np.ndarray:
 
 def _require_lib():
     lib = get_native_lib()
-    if lib is None or not hasattr(lib, "intaglio_aj2_draw"):
+    if lib is None or not hasattr(lib, "intaglio_aj2_block_eigs"):
         raise RuntimeError(
-            "INTAGLIO v0.7.0 spectral core requires the compiled native C++20 library (libintaglio_core)."
+            "INTAGLIO spectral core requires the compiled native C++20 library (libintaglio_core)."
         )
     return lib
 
@@ -415,15 +415,6 @@ def _coord_order(cov: Dict[str, Any]) -> np.ndarray:
     equal = (ch[ids[1:]] == ch[ids[:-1]]) & (st[ids[1:]] == st[ids[:-1]]) & (wd[ids[1:]] == wd[ids[:-1]])
     pos[ids] = np.cumsum(np.r_[False, ~equal])
     return pos
-
-
-def _content_hashes(lib, Y: Any, cov: Dict[str, Any]) -> np.ndarray:
-    rank = _coord_order(cov).astype(np.int32)
-    if _is_gpu_view(Y):
-        return Y.tape.content_hashes(rank)
-    out = np.empty(Y.shape[0], dtype=np.uint64)
-    lib.intaglio_aj2_content(Y.shape[0], *_csr_ptrs(Y), *_ptr(rank, out))
-    return out
 
 
 class _Collision:
@@ -1004,6 +995,8 @@ class _SpectralBase:
             c_meas = C.measures(pairs=True)
             self.mass = c_meas[0]
             self.pair_mass = c_meas[2]
+            if bool(np.any(self.pair_mass < 0.0)) or not bool(np.isfinite(self.mass + self.pair_mass).all()):
+                raise RuntimeError("GPU moments(pairs=True) invariant violation.")
             from ._cuda_backend import CudaCollision
             self.QY = M = _mm_f64(lib, C, Q)
             self.J = np.column_stack([Q, L])
@@ -1221,21 +1214,125 @@ def _leading_eig(apply_fn, Q: np.ndarray, n: int, seed: int, width: float, resol
     return {"root": v, "steps": len(diag), "converged": did_conv}
 
 
-def _signed_horizon_edge(
+def _solve_qve_2sided(
+    row_v: np.ndarray,
+    col_v: np.ndarray,
+    n_eff: float,
+    prior: Optional[Tuple[float, float]] = None,
+    row_w: Optional[np.ndarray] = None,
+) -> Tuple[float, float, float]:
+    """Exact 2-sided heterogeneous-variance Marchenko-Pastur / Dyson QVE upper edge and Airy scale.
+
+    Uses probability-weighted row measure ``w`` (normalized ``sum(w) == 1``, ``sum(w * a) == 1``)
+    so design/batch projection leverage matches exact Silverstein / Marchenko-Pastur scaling across
+    any batch count ``q``, and factors out ``b_max = max(col_v)`` for full scale invariance.
+    """
+    from scipy.optimize import minimize_scalar
+
+    a_raw = np.asarray(row_v, dtype=np.float64)
+    w_raw = np.ones_like(a_raw) if row_w is None else np.asarray(row_w, dtype=np.float64)
+    if w_raw.shape != a_raw.shape:
+        raise ValueError("row_w must have the same shape as row_v.")
+    mask_a = np.isfinite(a_raw) & (a_raw > 0.0) & np.isfinite(w_raw) & (w_raw > 0.0)
+    a = a_raw[mask_a]
+    w = w_raw[mask_a]
+    b_raw = np.asarray(col_v, dtype=np.float64)
+    b = b_raw[np.isfinite(b_raw) & (b_raw > 0.0)]
+    if a.size < 2 or b.size < 2 or n_eff < 2.0:
+        return 0.0, 0.0, 0.0
+
+    # Factor out both row scale and column scale b_max for full floating-point scale invariance
+    a_max_raw = float(a.max())
+    w_max_raw = float(w.max())
+    b_max = float(b.max())
+    if a_max_raw <= 0.0 or w_max_raw <= 0.0 or b_max <= 0.0 or not math.isfinite(b_max):
+        return 0.0, 0.0, 0.0
+    w = w / w_max_raw
+    w_sum = float(w.sum())
+    if w_sum <= 0.0 or not math.isfinite(w_sum):
+        return 0.0, 0.0, 0.0
+    w = w / w_sum
+    a = a / a_max_raw
+    wa_mean = float(np.dot(w, a))
+    if wa_mean <= 0.0 or not math.isfinite(wa_mean):
+        return 0.0, 0.0, 0.0
+    a = a / wa_mean
+    wa = w * a
+    wa2 = wa * a
+    a_max = float(a.max())
+
+    b = b / b_max
+    b2 = b * b
+    u_max = 1.0
+    prior_sc: Optional[Tuple[float, float]] = None
+    if prior is not None and prior[0] > 0.0 and prior[1] > 0.0:
+        prior_sc = (float(prior[0]) / b_max, float(prior[1]))
+
+    def _z_and_deriv(u: float) -> Tuple[float, float]:
+        inv1 = 1.0 / (1.0 - u * b)
+        K = (u / n_eff) * float(np.dot(b2, inv1))
+        s_lo = 1e-14 * (1.0 / u)
+        s_hi = (1.0 / u) * 1.01
+        delta_a = (a_max - a) * K
+        while float(np.sum(wa / (s_lo + delta_a))) < u and s_lo > 1e-300:
+            s_lo *= 0.1
+        if float(np.sum(wa / (s_lo + delta_a))) <= u:
+            s = s_lo
+        else:
+            s = brentq(
+                lambda sv: float(np.sum(wa / (sv + delta_a))) - u,
+                s_lo, s_hi, xtol=1e-14 * s_hi, rtol=1e-13,
+            )
+        z = a_max * K + s
+        d_i = z - a * K
+        inv_d2 = 1.0 / (d_i * d_i)
+        S1 = float(np.dot(wa, inv_d2))
+        S2 = float(np.dot(wa2, inv_d2))
+        Kp = float(np.dot(b2, inv1 * inv1)) / n_eff
+        zp = (Kp * S2 - 1.0) / max(S1, 1e-300)
+        if prior_sc is not None:
+            U_p, frac = prior_sc
+            sp_v = U_p * u
+            rt = math.hypot(1.0 - sp_v, 2.0 * math.sqrt(max(frac * sp_v, 0.0)))
+            if sp_v <= 1.0:
+                h_val = 2.0 * frac * sp_v / (rt + (1.0 - sp_v))
+                h_d = U_p * frac * (2.0 * sp_v / (rt + (1.0 - sp_v)) + 1.0) / rt
+            else:
+                h_val = 0.5 * (rt + (sp_v - 1.0))
+                h_d = 0.5 * U_p * (1.0 + ((sp_v - 1.0) + 2.0 * frac) / rt)
+            z += h_val / u
+            zp += (h_d * u - h_val) / (u * u)
+        return z, zp
+
+    u_lo = 1e-9 * u_max
+    u_hi = (1.0 - 1e-9) * u_max
+    if _z_and_deriv(u_lo)[1] < 0.0 and _z_and_deriv(u_hi)[1] > 0.0:
+        u_star = brentq(lambda uv: _z_and_deriv(uv)[1], u_lo, u_hi, xtol=1e-13 * u_max, rtol=1e-12)
+    else:
+        u_star = float(
+            minimize_scalar(
+                lambda uv: _z_and_deriv(uv)[0], bounds=(u_lo, u_hi),
+                method="bounded", options={"xatol": 1e-13 * u_max},
+            ).x
+        )
+    z_star, _ = _z_and_deriv(u_star)
+    du = min(max(1e-6 * u_star, 1e-12 * u_max), 0.25 * min(u_star, u_max - u_star))
+    zpp = (_z_and_deriv(u_star + du)[1] - _z_and_deriv(u_star - du)[1]) / (2.0 * du)
+    tw = (abs(0.5 * max(zpp, 0.0)) ** (1.0 / 3.0)) * (n_eff ** (-2.0 / 3.0))
+    thr = z_star + tw * ((1.5 * math.log(max(n_eff, 2.0))) ** (2.0 / 3.0))
+    return float(thr * b_max), float(z_star * b_max), float(tw * b_max)
+
+
+def _deterministic_block_qve_edge(
     lib,
     prior: _BalancedPriorOp,
-    hashes: np.ndarray,
     cov: Dict[str, Any],
-    seed: int,
     horizon_bp: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Random-phase genomic-horizon-capped signed block null edge (Gate-2 Fix 2)."""
+    """Deterministic 2-grid half-shifted Residual-Congruence Block-QVE spectral null edge."""
     t0 = time.perf_counter()
     base = prior.base
-    n, f = base.Y.shape
-    mass_c = _m24(lib, base.C)[0]
-    q_proj = np.sum(base.QY * base.QY, axis=1)
-    c_val = np.divide(q_proj, mass_c, out=np.zeros(f), where=mass_c > 0.0)
+    _, f = base.Y.shape
     order = _coord_order(cov).astype(np.int32)
     p_sites = int(order.max()) + 1
     chrom_codes = np.unique(np.asarray(cov["chrom"]), return_inverse=True)[1].astype(np.int32)
@@ -1246,49 +1343,13 @@ def _signed_horizon_edge(
     H_bp = int(horizon_bp) if horizon_bp is not None else max(32768, int(32 * np.median(wi_f)))
     site_pos = np.empty(p_sites, dtype=np.int64)
     site_pos[order] = st_f
-
     parts = np.r_[0, np.flatnonzero(np.diff(chrom)) + 1, p_sites].astype(np.int32)
-    max_k_h = 1
-    for a0, b0 in zip(parts, parts[1:]):
-        ps = site_pos[a0:b0]
-        if len(ps) > 1:
-            r_idx = np.searchsorted(ps, ps + H_bp, side="right")
-            max_k_h = max(max_k_h, int(np.max(r_idx - np.arange(len(ps)))))
 
-    v_r = np.sqrt(c_val) / (1.0 + c_val)
-    a_r = np.divide(v_r, np.sqrt(mass_c), out=np.zeros_like(v_r), where=mass_c > 0.0)
-    g_r = v_r * v_r * np.maximum(0.0, 1.0 - c_val)
-    B_qy = np.ascontiguousarray(base.QY, dtype=np.float64)
-    idx_ord = np.argsort(order, kind="stable").astype(np.int32)
-    ptr_ord = np.r_[0, np.bincount(order).cumsum()].astype(np.int32)
-    lengths = np.diff(parts).astype(np.int64)
-    k_cap = max(2, min(int(lengths.max()), max_k_h))
-    widths = [1 << i for i in range((k_cap - 1).bit_length() + 1) if (1 << i) <= k_cap] or [1]
-
-    use_gpu = _is_gpu_view(base.C)
-    best = -math.inf
-    found = False
-    for k_w in widths:
-        if use_gpu:
-            from ._cuda_backend import translated_gpu_slabs
-            work, r_out = translated_gpu_slabs(lib, n, parts, k_w, ptr_ord, idx_ord, base.C, a_r, B_qy, g_r)
-        else:
-            work = np.zeros(6, dtype=np.int64)
-            r_out = np.zeros(5, dtype=np.float64)
-            err = lib.intaglio_aj2_translated(
-                n, B_qy.shape[1], len(parts) - 1, k_w,
-                *_ptr(parts, ptr_ord, idx_ord), *_csr_ptrs(base.C), *_ptr(a_r, B_qy, g_r, work, r_out),
-            )
-            if err != 0:
-                raise RuntimeError(f"intaglio_aj2_translated failed with code {err}.")
-        if work[1] > 0 and r_out[1] > best:
-            best = float(r_out[1])
-            found = True
-        if best >= 1.0:
-            break
-    ratio = best if found else 0.0
-    rho = min(1.0, max(0.0, ratio))
-    q_w = np.divide(c_val, c_val + rho, out=np.zeros_like(c_val), where=c_val > 0.0)
+    # Pure Bayes-odds genomic coordinate z_pos (prevents dense contiguous biological markers from
+    # collapsing into one giant window while grouping sparse locally correlated cis bins cleanly).
+    q_proj = np.sum(base.QY * base.QY, axis=1)
+    c_val = np.divide(q_proj, base.mass, out=np.zeros(f, dtype=np.float64), where=base.mass > 0.0)
+    q_w = np.divide(c_val, c_val + 1.0, out=np.zeros_like(c_val), where=c_val > 0.0)
     prob = np.bincount(order, weights=q_w)
     z_pos = np.empty(p_sites, dtype=np.float64)
     for i0, j0 in zip(parts, parts[1:]):
@@ -1300,75 +1361,76 @@ def _signed_horizon_edge(
             d_pr = 0.5 * (pr[:-1] + pr[1:])
             z_pos[i0 + 1 : j0] = z_pos[i0] + np.cumsum(np.maximum(d_pr, d_bp))
 
+    H_c = np.ascontiguousarray(base.H, dtype=np.float64)
+    K_c = np.ascontiguousarray(_mm_f64(lib, base.C, base.J), dtype=np.float64)
+    HJ_c = np.ascontiguousarray(H_c @ base.JJ, dtype=np.float64)
+    a_res = np.maximum(0.0, base.share * base.mass)
+    atoms_c = np.ascontiguousarray(base.atoms, dtype=np.float64)
+    d_pair = np.ascontiguousarray(
+        np.sqrt(np.divide(atoms_c, a_res, out=np.zeros(f, dtype=np.float64), where=a_res > 0.0)),
+        dtype=np.float64,
+    )
+    t_scale = float(np.max(prior.T * prior.T))
+    prior_arg = (prior.amplitude, 1.0 / prior.ne) if prior.amplitude > 0.0 else None
+    use_gpu = _is_gpu_view(base.C)
+    jacobi_cut = 32
+
+    best_thr = -math.inf
+    best_edge = 0.0
+    best_tw = 0.0
+    grid_edges: List[float] = []
+    for phase in (0.0, 0.5):
+        m_blk = np.floor(z_pos + phase).astype(np.int64)
+        ch_chg = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
+        h_blk = np.cumsum(np.r_[False, ch_chg], dtype=np.int32)[order]
+        ord_b = np.argsort(h_blk, kind="stable").astype(np.int32)
+        h_s = h_blk[ord_b]
+        n_blks = int(h_s[-1]) + 1
+        counts = np.bincount(h_s, minlength=n_blks).astype(np.int32)
+        blk_ptr = np.r_[0, np.cumsum(counts)].astype(np.int32)
+        if use_gpu:
+            from ._cuda_backend import block_eigs_gpu
+            out_eigs = block_eigs_gpu(
+                lib, base.C.tape, blk_ptr, ord_b, counts,
+                H_c, K_c, HJ_c, atoms_c, d_pair, jacobi_cut=jacobi_cut,
+            )
+        else:
+            large_idx = np.flatnonzero(counts > jacobi_cut)
+            large_off = np.zeros(n_blks, dtype=np.int64)
+            tot_large = 0
+            for b_i in large_idx:
+                large_off[b_i] = tot_large
+                tot_large += int(counts[b_i]) * int(counts[b_i])
+            large_mats = np.empty(max(1, tot_large), dtype=np.float64)
+            out_eigs = np.empty(f, dtype=np.float64)
+            rc = int(lib.intaglio_aj2_block_eigs(
+                n_blks, int(H_c.shape[1]), jacobi_cut,
+                *_ptr(blk_ptr, ord_b), *_csr_ptrs(base.C),
+                *_ptr(H_c, K_c, HJ_c, atoms_c, d_pair, out_eigs, large_off, large_mats),
+            ))
+            if rc != 0:
+                raise RuntimeError(f"intaglio_aj2_block_eigs failed with code {rc}.")
+            for b_i in large_idx:
+                k_b = int(counts[b_i])
+                o0 = int(large_off[b_i])
+                p0 = int(blk_ptr[b_i])
+                M = large_mats[o0 : o0 + k_b * k_b].reshape(k_b, k_b)
+                out_eigs[p0 : p0 + k_b] = la.eigvalsh(M)
+        ev = out_eigs * t_scale
+        ev = ev[ev > 0.0]
+        row_w = np.where(base.s > 0.0, np.maximum(0.0, 1.0 - _norm_rows(base.Q)), 0.0)
+        thr_g, edge_g, tw_g = _solve_qve_2sided(prior.diag, ev, prior.ne, prior=prior_arg, row_w=row_w)
+        grid_edges.append(edge_g)
+        if thr_g > best_thr:
+            best_thr, best_edge, best_tw = thr_g, edge_g, tw_g
+
     d_info = prior.info
-    width = float(d_info["tw"])
-    pad = math.sqrt(2.0) * 3.5 * width
-    denom_s = max(float(d_info["edge"]) + max(0.0, float(prior.diag.max())), 1e-12)
-    arg_s = max(1.0 + 1e-12, 1.0 + 2.0 * max(pad, 1e-12) / denom_s)
-    steps = max(2, min(n, int(math.ceil(math.acosh(math.sqrt(max(n, 2))) / math.acosh(arg_s)))))
-    row_mass = _rowsums(lib, base.Y, base.share)[1]
-    Q0 = base.Q
-    lev0 = _norm_rows(Q0)
-    share_c = np.ascontiguousarray(base.share, dtype=np.float64)
-
-    if use_gpu:
-        from ._cuda_backend import lead4_signed_gpu
-        blocks_4: List[np.ndarray] = []
-        nonces_4: List[int] = []
-        seeds_4: List[int] = []
-        for j_draw in range(4):
-            phase = j_draw / 4.0
-            nonces_4.append(int(seed + 17 + 99991 * j_draw))
-            seeds_4.append(int(seed + 7919 + 104729 * j_draw))
-            m_blk = np.floor(z_pos + phase).astype(np.int64)
-            changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
-            blocks_4.append(np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32))
-        roots_signed = lead4_signed_gpu(
-            base.Y.tape, prior, hashes, blocks_4, nonces_4,
-            row_mass, Q0, lev0, share_c, seeds_4, width, steps,
-        )
-    else:
-        roots_signed = []
-        v_draw = np.empty_like(base.C.data)
-        for j_draw in range(4):
-            phase = j_draw / 4.0
-            nonce = int(seed + 17 + 99991 * j_draw)
-            m_blk = np.floor(z_pos + phase).astype(np.int64)
-            changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
-            h_blk = np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32)
-
-            lib.intaglio_aj2_draw(f, *_csr_ptrs(base.C), *_ptr(hashes, h_blk), nonce, int(v_draw.ctypes.data))
-            C_s = _make_csr_i64(v_draw, base.C.indices, base.C.indptr, base.C.shape)
-            pk_s = _Collision(lib, C_s, ix=base.pk.ix, sptr=base.pk.sptr, tmp=base.pk.tmp)
-            pk_s.one = share_c
-            pk_s._has_w = True
-            R0 = np.column_stack([pk_s.one_col(col) for col in Q0.T])
-            v0 = row_mass + np.einsum("ij,ij->i", Q0, Q0 @ (Q0.T @ R0) - 2.0 * R0)
-            D_s = np.divide(v0, 1.0 - lev0, out=np.zeros_like(v0), where=lev0 < 1.0 - np.finfo(float).eps)
-
-            def _apply_s(U_in: np.ndarray) -> np.ndarray:
-                Rm = _subtract_Q(prior.Q, U_in)
-                Vm = _subtract_Q(Q0, prior.T[:, None] * Rm)
-                Gm = np.column_stack([pk_s.one_col(col) for col in Vm.T])
-                Hm = _subtract_Q(Q0, Gm - D_s[:, None] * Vm)
-                out = _subtract_Q(prior.Q, prior.T[:, None] * Hm)
-                if prior.amplitude > 0.0:
-                    out = out + prior.b[:, None] * (prior.amplitude * (prior.b @ U_in))
-                return out
-
-            rec = _leading_eig(_apply_s, prior.Q, n, int(seed + 7919 + 104729 * j_draw), width, steps)
-            roots_signed.append(float(rec["root"]))
-            del C_s, pk_s
-        del v_draw
-
-    edge = max(roots_signed)
-    threshold = edge + pad
-    d_info["edge"] = edge
-    d_info["threshold"] = threshold
-    d_info["companion"] = {"ratio": ratio, "allowance": rho, "k_cap": k_cap, "H_bp": H_bp}
-    d_info["signed_roots"] = roots_signed
-    d_info["signed_s"] = time.perf_counter() - t0
-    return d_info["companion"]
+    d_info["edge"] = best_edge
+    d_info["threshold"] = best_thr
+    d_info["tw"] = best_tw
+    d_info["qve_grid_edges"] = grid_edges
+    d_info["edge_s"] = time.perf_counter() - t0
+    return {"mode": "block_qve_2grid", "H_bp": H_bp, "grid_edges": grid_edges}
 
 
 def _lanczos_above_edge(op: _BalancedPriorOp, seed: int) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
@@ -1452,14 +1514,13 @@ def _fit_component(
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     if Y.shape[0] < 3 or Y.shape[1] < 2:
         return np.empty((Y.shape[0], 0), dtype=np.float64), {"degenerate": True, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
-    hashes = _content_hashes(lib, Y, cov)
     base = _SpectralBase(lib, X, Y, C, cov)
     if base.info.get("degenerate") or (Y.shape[0] - base.Q.shape[1]) <= 1:
         return np.empty((Y.shape[0], 0), dtype=np.float64), {**base.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
     op = _BalancedPriorOp(lib, base, cov, X)
     if float(op.info.get("tw", 0.0)) <= 0.0 or not math.isfinite(float(op.info.get("edge", 0.0))):
         return np.empty((Y.shape[0], 0), dtype=np.float64), {**op.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
-    _signed_horizon_edge(lib, op, hashes, cov, seed, horizon_bp=horizon_bp)
+    _deterministic_block_qve_edge(lib, op, cov, horizon_bp=horizon_bp)
     roots, U, cert = _lanczos_above_edge(op, seed)
     if max_rank is not None and max_rank >= 0 and len(roots) > int(max_rank):
         roots = roots[: int(max_rank)]

@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.8
+# INTAGLIO v0.14.9
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,25 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.14.9
+
+- **Deterministic 2-grid Residual-Congruence Block-QVE spectral edge (`src/intaglio/_aj2_core.py`, `src/intaglio/csrc/intaglio_aj2.hpp`, `src/intaglio/_cuda_backend.py`, `src/intaglio/csrc/intaglio_cuda.cu`):** Replaces the 4-draw random-sign Lanczos null edge and its empirical Tracy-Widom padding with an exact deterministic 2-sided heterogeneous-variance Quadratic Vector Equation (QVE) solved over exact local cis block residual-congruence eigenvalues across two half-shifted Bayes-odds genomic grids (using scale-invariant C++20/OpenMP cyclic Jacobi for blocks up to 32 features and exact LAPACK `eigvalsh` above, with zero block-subdivision cap, probability-weighted design-residual row leverage measures, and full scale invariance across 1e-200 to 1e+200). Eliminates seed-driven rank flips completely (5-seed 15-NN Jaccard 1.000000 across Arabidopsis, Buenrostro, Chen, and PBMC 3k, with exact cross-CPU parity under `AVX512F` disabled), eliminates 25/25 high-batch-count multi-batch null false-call runs and 4 false dimensions on boundary-straddling 16x cis-block nulls, and retires two fixed constants (`n_signed_draws = 4` and `tw_pad = 3.5`).
+- **2.90x faster BMMC 69k CPU & 2.02x faster BMMC 69k L4 GPU with lower host RAM:** Deleting the 4 signed Lanczos solves and their `v_draw` buffer cuts end-to-end BMMC 69k CPU wall time from 163.29 s to 56.40 s (-852.5 MB host RSS) and NVIDIA L4 GPU wall time from 67.74 s to 33.61 s (-30.5 MB host RSS, 2.47 GB peak VRAM, 0.0 MB pool retained after return). On Cusanovich 45k, the exact local block edge recovers 147 vs 97 biological tissue dimensions, lifting 15-NN purity from 0.8363 to 0.8408 (+0.45 pp), macro purity from 0.8245 to 0.8293 (+0.48 pp), and 10x depth mixing from 0.1966 to 0.2214 (+2.48 pp) while cutting CPU peak RSS by 1,441.1 MB (with +42.7 s CPU / +29.7 s L4 GPU wall from the 50 additional retained Lanczos eigenvectors; 5.19 GB peak VRAM).
+- **Hardened GPU backend & `embedding.backend` provenance (`src/intaglio/embedding.py`, `src/intaglio/_cuda_backend.py`, `src/intaglio/csrc/intaglio_cuda.cu`):** Exposes `IntaglioEmbedding.backend` (`"cpu"` or `"cuda"`, preserved across `save()`/`load()`), enforces pure 7-bit ASCII CUDA kernel source (safe under `LC_ALL=C` containers), adds thread-safe per-device NVRTC module caching, partial-init GPU cleanup on OOM, NaN-safe refresh gating, strict `device="cuda"` validation even on empty matrices, and GPU `pair_mass` finite/non-negative checks, while preserving exact 0.0 bulk calling/footprinting parity and 0 false calls across all 5 null classes on both CPU and L4 GPU.
+
+| Paired benchmark (3-run mean, fresh OS subprocesses) | v0.14.8 | v0.14.9 | Change |
+|---|---:|---:|---|
+| BMMC 69k end-to-end CPU wall (s) | 163.29 | 56.40 | 2.90x faster (-106.9 s on CPU) |
+| BMMC 69k end-to-end CPU RSS (MB) | 6365.4 | 5512.9 | -852.5 MB lower host RAM |
+| BMMC 69k end-to-end NVIDIA L4 wall (s) | 67.74 | 33.61 | 2.02x faster (2.47 GB peak VRAM, Jaccard 1.000000) |
+| BMMC 69k end-to-end NVIDIA L4 host RSS (MB) | 5367.5 | 5337.0 | -30.5 MB lower host RAM (0.0 MB VRAM after return) |
+| Cusanovich 45k end-to-end CPU RSS (MB) | 12224.0 | 10782.9 | -1,441.1 MB lower CPU RAM |
+| Cusanovich 45k 15-NN purity | 0.8363 | 0.8408 | +0.45 pp (+0.48 pp macro, +2.48 pp depth mixing; 147 vs 97 dims) |
+| Cusanovich 45k end-to-end NVIDIA L4 wall (s) | 77.16 | 106.83 | +29.7 s for 50 extra retained biological dims (5.19 GB VRAM, Jaccard 1.000000) |
+| Arabidopsis 5-seed 15-NN Jaccard | 0.9715 | 1.0000 | 0 rank flips across seeds (27 == 27) |
+| Multi-batch structureless null false-call runs (25 tests) | 25 | 0 | 100% false-call elimination via design-residual row weights |
+| Boundary-straddling 16x cis-block null rank | 4 | 0 | 100% false-dimension elimination |
 
 ## What's new in v0.14.8
 
@@ -661,7 +680,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.8},
+  version = {0.14.9},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

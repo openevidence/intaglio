@@ -50,29 +50,6 @@ inline int aj2_boundary64(int n, const L *rp, int t, int nt) {
 }  // namespace intaglio_aj2_detail
 
 
-// ---- abnull.cpp ----
-namespace intaglio_aj2_ns_0 {
-using namespace intaglio_aj2_detail;
-// Fitted positions are feature-major; only the stored value changes sign.
-extern "C" void intaglio_aj2_draw(int p, const L* offsets, const int* index, const float* values,
-    const uint64_t* key, const int* block, uint64_t seed, float* target) {
-    const uint64_t m2 = 0xBF58476D1CE4E5B9ULL, m3 = 0x94D049BB133111EBULL;
-    const uint64_t nonce = (seed * 0x9E3779B97F4A7C15ULL) ^ m2;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
-#endif
-    for (int j = 0; j < p; j++) {
-        uint64_t a = static_cast<uint32_t>(block[j]) * m2 ^ nonce;
-        for (L k = offsets[j]; k < offsets[j + 1]; k++) {
-            uint64_t z = key[index[k]] ^ a;
-            z = (z ^ (z >> 30)) * m2; z = (z ^ (z >> 27)) * m3; z ^= z >> 31;
-            target[k] = (z & 1ULL) ? -values[k] : values[k];
-        }
-    }
-}
-}  // namespace intaglio_aj2_ns_0
-
-
 // ---- ajcore.cpp ----
 namespace intaglio_aj2_ns_1 {
 using namespace intaglio_aj2_detail;
@@ -194,110 +171,6 @@ extern "C" void intaglio_aj2_transfer(int n, int levels, int m, int response, co
     }
 }
 }  // namespace intaglio_aj2_ns_2
-
-
-// ---- bowindows.cpp ----
-namespace intaglio_aj2_ns_3 {
-using namespace intaglio_aj2_detail;
-struct total {
-    double sum = 0., err = 0.;
-    void add(double x) { double t = sum + x; err += std::abs(sum) >= std::abs(x) ? (sum - t) + x : (x - t) + sum; sum = t; }
-    double get() const { return sum + err; }
-};
-struct item {
-    double maximum = -std::numeric_limits<double>::infinity();
-    double raw = 0., removed = 0., residual = 0.;
-    I l = -1, r = -1;
-    L checked = 0, used = 0, entries = 0;
-    void observe(I lo, I hi, double y, double z, double d) {
-        const double v = (y - z) / d;
-        if (v > maximum || (v == maximum && lo < l)) {
-            maximum = v; raw = y; removed = z; residual = d; l = lo; r = hi;
-        }
-    }
-};
-struct interval { I start, stop, width; };
-struct scratch {
-    std::vector<total> row;
-    std::vector<I> epoch;
-    explicit scratch(std::size_t n) : row(n), epoch(n, -1) {}
-};
-struct input {
-    const L *ptr;
-    const I *row, *order, *first;
-    const float *entry;
-    const double *scale, *QY, *variance;
-    I n, q;
-    item apply(scratch& store, interval part) const {
-        total self, base, diag; I count = 0; item best;
-        auto product = [&](I site, bool add) {
-            for (I u = first[site]; u < first[site + 1]; ++u) {
-                I j = order[u]; double t = scale[j]; if (t == 0.) continue;
-                count += add ? 1 : -1; diag.add(add ? variance[j] : -variance[j]);
-                auto change = [&](L i, double x, total& energy) {
-                    if (store.epoch[i] != part.start) { store.row[i] = {}; store.epoch[i] = part.start; }
-                    total& y = store.row[i];
-                    if (!add) y.add(-x);
-                    energy.add((add ? 2. : -2.) * x * y.get());
-                    if (add) y.add(x);
-                };
-                best.entries += ptr[j + 1] - ptr[j];
-                for (L k = ptr[j]; k < ptr[j + 1]; ++k) change(row[k], double(entry[k]) * t, self);
-                for (I k = 0; k < q; ++k) change(L(n) + k, QY[L(j) * q + k] * t, base);
-            }
-        };
-        for (I j = part.start; j < part.start + part.width; ++j) product(j, true);
-        for (I l = part.start; l < part.stop; ++l) {
-            if (l > part.start) { product(l - 1, false); product(l + part.width - 1, true); }
-            ++best.checked;
-            double d = diag.get();
-            if (d > 0. && count > 0) {
-                ++best.used;
-                best.observe(l, l + part.width, count > 1 ? self.get() : 0., count > 1 ? base.get() : 0., d);
-            }
-        }
-        return best;
-    }
-};
-extern "C" int intaglio_aj2_translated(I n, I q, I ranges, I width, const I *chrom, const I *first, const I *order,
-        const L *ptr, const I *row, const float *entry, const double *scale, const double *QY, const double *variance,
-        L *charge, double *out) {
-    input data = {ptr, row, order, first, entry, scale, QY, variance, n, q};
-    try {
-        std::vector<interval> parts;
-        I chunk = std::max<I>(4096 / sizeof(double), width);
-        for (I k = 0; k < ranges; ++k) {
-            I start = chrom[k], length = chrom[k + 1] - start; if (length <= width / 2) continue;
-            I w = std::min<I>(width, length); I stop = chrom[k + 1] - w + 1;
-            for (L j = start; j < stop; j += chunk) parts.push_back({I(j), I(std::min<L>(j + chunk, stop)), w});
-        }
-        std::vector<item> result(parts.size()); int error = 0;
-#ifdef _OPENMP
-        #pragma omp parallel reduction(|:error)
-#endif
-        {
-            scratch frame(0);
-            try { frame = scratch(std::size_t(n) + q); } catch (const std::bad_alloc&) { error = 1; }
-#ifdef _OPENMP
-            #pragma omp for schedule(dynamic)
-#endif
-            for (L j = 0; j < L(parts.size()); ++j) { if (!error) result[j] = data.apply(frame, parts[j]); }
-        }
-        if (error) return -1;
-        item m;
-        for (const auto& t : result) {
-            m.checked += t.checked; m.used += t.used; m.entries += t.entries;
-            if (t.l >= 0) m.observe(t.l, t.r, t.raw, t.removed, t.residual);
-        }
-        charge[0] = m.checked; charge[1] = m.used; charge[2] = m.entries; charge[3] = parts.size(); charge[4] = m.l; charge[5] = m.r;
-        if (m.l < 0) return 0;
-        scratch frame(std::size_t(n) + q);
-        item check = data.apply(frame, {m.l, m.l + 1, m.r - m.l}); if (check.used != 1) return -2;
-        out[0] = m.maximum; out[1] = check.maximum; out[2] = check.raw; out[3] = check.removed; out[4] = check.residual;
-        return 0;
-    } catch (const std::bad_alloc&) { return -1; }
-}
-}  // namespace intaglio_aj2_ns_3
 
 
 // ---- bppair.cpp ----
@@ -1174,3 +1047,221 @@ extern "C" int intaglio_aj2_forest_cert(
     }
     return bad;
 }
+// ---- v0.14.9 Exact Deterministic Residual-Congruence Block Eigenvalues ----
+namespace intaglio_aj2_ns_bqve {
+using namespace intaglio_aj2_detail;
+
+static void jacobi_sym_eigvals(int k, double *A, double *out) {
+    if (k <= 0) return;
+    if (k == 1) { out[0] = A[0]; return; }
+    if (k == 2) {
+        const double tr = A[0] + A[3], df = A[0] - A[3];
+        const double rt = std::hypot(df, 2.0 * A[1]);
+        out[0] = 0.5 * (tr + rt);
+        out[1] = 0.5 * (tr - rt);
+        return;
+    }
+    for (int sweep = 0; sweep < 25; ++sweep) {
+        double off = 0.0, diag_sq = 0.0;
+        for (int i = 0; i < k; ++i) diag_sq += A[i * k + i] * A[i * k + i];
+        for (int p = 0; p < k - 1; ++p)
+            for (int q = p + 1; q < k; ++q)
+                off += A[p * k + q] * A[p * k + q];
+        if (off <= 1e-30 * diag_sq) break;
+        for (int p = 0; p < k - 1; ++p) {
+            for (int q = p + 1; q < k; ++q) {
+                const double apq = A[p * k + q];
+                if (std::abs(apq) <= 1e-16 * std::sqrt(std::abs(A[p * k + p] * A[q * k + q]))) continue;
+                const double tau = (A[q * k + q] - A[p * k + p]) / (2.0 * apq);
+                const double t = (tau >= 0.0) ? (1.0 / (tau + std::hypot(1.0, tau)))
+                                              : (-1.0 / (-tau + std::hypot(1.0, tau)));
+                const double c = 1.0 / std::hypot(1.0, t);
+                const double s = t * c;
+                A[p * k + p] -= t * apq;
+                A[q * k + q] += t * apq;
+                A[p * k + q] = A[q * k + p] = 0.0;
+                for (int r = 0; r < k; ++r) {
+                    if (r == p || r == q) continue;
+                    const double arp = A[r * k + p], arq = A[r * k + q];
+                    A[r * k + p] = A[p * k + r] = c * arp - s * arq;
+                    A[r * k + q] = A[q * k + r] = s * arp + c * arq;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < k; ++i) out[i] = A[i * k + i];
+}
+
+// Compute exact hollow-congruence residual block covariance eigenvalues on CPU CSC:
+//   Sigma[u, u] = atoms[fu]  (exact hollow diagonal, zero double-projection)
+//   Sigma[u, v] = d_pair[fu] * d_pair[fv] * (<C[fu], C[fv]> - H[fu].K[fv] - K[fu].H[fv] + HJ[fu].H[fv])
+// Blocks with k <= jacobi_cut are solved in-place via cyclic Jacobi; blocks with k > jacobi_cut
+// have their exact k x k symmetric matrix written to large_mats + large_off[b] for LAPACK eigvalsh.
+extern "C" int intaglio_aj2_block_eigs(
+    int n_blocks, int r_dim, int jacobi_cut,
+    const I *blk_ptr, const I *feat_idx,
+    const L *cp, const I *ci, const float *cx,
+    const double *H, const double *K, const double *HJ,
+    const double *atoms, const double *d_pair,
+    double *out_eigs,
+    const L *large_off, double *large_mats
+) {
+    if (n_blocks <= 0) return 0;
+    int err = 0;
+    #ifdef _OPENMP
+    #pragma omp parallel
+    #endif
+    {
+        try {
+            std::vector<double> M_loc;
+            #ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 64)
+            #endif
+            for (int b = 0; b < n_blocks; ++b) {
+                const int p0 = blk_ptr[b], p1 = blk_ptr[b + 1], k = p1 - p0;
+                if (k <= 0) continue;
+                if (k == 1) {
+                    const double av = atoms[feat_idx[p0]];
+                    out_eigs[p0] = (std::isfinite(av) && av > 0.0) ? av : 0.0;
+                    continue;
+                }
+                const bool is_large = (k > jacobi_cut);
+                double *M = nullptr;
+                if (is_large) {
+                    M = large_mats + large_off[b];
+                } else {
+                    if (int(M_loc.size()) < k * k) M_loc.resize(size_t(k) * size_t(k));
+                    M = M_loc.data();
+                }
+                for (int u = 0; u < k; ++u) {
+                    const int fu = feat_idx[p0 + u];
+                    const double au = atoms[fu];
+                    M[u * k + u] = (std::isfinite(au) && au > 0.0) ? au : 0.0;
+                    const double du = d_pair[fu];
+                    if (!(du > 0.0) || !std::isfinite(du)) {
+                        for (int v = u + 1; v < k; ++v) M[u * k + v] = M[v * k + u] = 0.0;
+                        continue;
+                    }
+                    const L a0 = cp[fu], a1 = cp[fu + 1];
+                    const double *Hu = (r_dim > 0) ? (H + L(fu) * r_dim) : nullptr;
+                    const double *Ku = (r_dim > 0) ? (K + L(fu) * r_dim) : nullptr;
+                    const double *HJu = (r_dim > 0) ? (HJ + L(fu) * r_dim) : nullptr;
+                    for (int v = u + 1; v < k; ++v) {
+                        const int fv = feat_idx[p0 + v];
+                        const double dv = d_pair[fv];
+                        if (!(dv > 0.0) || !std::isfinite(dv)) {
+                            M[u * k + v] = M[v * k + u] = 0.0;
+                            continue;
+                        }
+                        const L b0 = cp[fv], b1 = cp[fv + 1];
+                        double dot = 0.0;
+                        L pa = a0, pb = b0;
+                        while (pa < a1 && pb < b1) {
+                            const I ia = ci[pa], ib = ci[pb];
+                            if (ia == ib) { dot += double(cx[pa]) * double(cx[pb]); ++pa; ++pb; }
+                            else if (ia < ib) { ++pa; }
+                            else { ++pb; }
+                        }
+                        double lr = 0.0;
+                        if (r_dim > 0) {
+                            const double *Hv = H + L(fv) * r_dim;
+                            const double *Kv = K + L(fv) * r_dim;
+                            for (int r = 0; r < r_dim; ++r) {
+                                lr += Hu[r] * Kv[r] + Ku[r] * Hv[r] - HJu[r] * Hv[r];
+                            }
+                        }
+                        const double val = du * dv * (dot - lr);
+                        M[u * k + v] = M[v * k + u] = std::isfinite(val) ? val : 0.0;
+                    }
+                }
+                if (!is_large) jacobi_sym_eigvals(k, M, out_eigs + p0);
+            }
+        } catch (const std::bad_alloc &) {
+            #ifdef _OPENMP
+            #pragma omp atomic write
+            #endif
+            err = -1;
+        }
+    }
+    return err;
+}
+
+// Companion kernel consuming precomputed sparse pair dot products <C[fu], C[fv]> (e.g., from GPU tape).
+// pair_off[b] points into pair_dots for block b's k*(k-1)/2 upper-triangle pairs (u < v).
+extern "C" int intaglio_aj2_block_eigs_from_dots(
+    int n_blocks, int r_dim, int jacobi_cut,
+    const I *blk_ptr, const I *feat_idx,
+    const L *pair_off, const double *pair_dots,
+    const double *H, const double *K, const double *HJ,
+    const double *atoms, const double *d_pair,
+    double *out_eigs,
+    const L *large_off, double *large_mats
+) {
+    if (n_blocks <= 0) return 0;
+    int err = 0;
+    #ifdef _OPENMP
+    #pragma omp parallel
+    #endif
+    {
+        try {
+            std::vector<double> M_loc;
+            #ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 64)
+            #endif
+            for (int b = 0; b < n_blocks; ++b) {
+                const int p0 = blk_ptr[b], p1 = blk_ptr[b + 1], k = p1 - p0;
+                if (k <= 0) continue;
+                if (k == 1) {
+                    const double av = atoms[feat_idx[p0]];
+                    out_eigs[p0] = (std::isfinite(av) && av > 0.0) ? av : 0.0;
+                    continue;
+                }
+                const bool is_large = (k > jacobi_cut);
+                double *M = nullptr;
+                if (is_large) {
+                    M = large_mats + large_off[b];
+                } else {
+                    if (int(M_loc.size()) < k * k) M_loc.resize(size_t(k) * size_t(k));
+                    M = M_loc.data();
+                }
+                L pd_idx = pair_off[b];
+                for (int u = 0; u < k; ++u) {
+                    const int fu = feat_idx[p0 + u];
+                    const double au = atoms[fu];
+                    M[u * k + u] = (std::isfinite(au) && au > 0.0) ? au : 0.0;
+                    const double du = d_pair[fu];
+                    const double *Hu = (r_dim > 0) ? (H + L(fu) * r_dim) : nullptr;
+                    const double *Ku = (r_dim > 0) ? (K + L(fu) * r_dim) : nullptr;
+                    const double *HJu = (r_dim > 0) ? (HJ + L(fu) * r_dim) : nullptr;
+                    for (int v = u + 1; v < k; ++v) {
+                        const double dot = pair_dots[pd_idx++];
+                        const int fv = feat_idx[p0 + v];
+                        const double dv = d_pair[fv];
+                        if (!(du > 0.0) || !(dv > 0.0) || !std::isfinite(du) || !std::isfinite(dv)) {
+                            M[u * k + v] = M[v * k + u] = 0.0;
+                            continue;
+                        }
+                        double lr = 0.0;
+                        if (r_dim > 0) {
+                            const double *Hv = H + L(fv) * r_dim;
+                            const double *Kv = K + L(fv) * r_dim;
+                            for (int r = 0; r < r_dim; ++r) {
+                                lr += Hu[r] * Kv[r] + Ku[r] * Hv[r] - HJu[r] * Hv[r];
+                            }
+                        }
+                        const double val = du * dv * (dot - lr);
+                        M[u * k + v] = M[v * k + u] = std::isfinite(val) ? val : 0.0;
+                    }
+                }
+                if (!is_large) jacobi_sym_eigvals(k, M, out_eigs + p0);
+            }
+        } catch (const std::bad_alloc &) {
+            #ifdef _OPENMP
+            #pragma omp atomic write
+            #endif
+            err = -1;
+        }
+    }
+    return err;
+}
+}  // namespace intaglio_aj2_ns_bqve
