@@ -127,6 +127,8 @@ def _fit_compact_opk_transform(
     X_leaf: SparseLike,
     Z_ref: np.ndarray,
     batch_labels: Optional[Sequence[str]] = None,
+    _gpu_tape: Any = None,
+    _gpu_active_idx: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Fit compact zero-constant O(P x D) residualized query projection onto frozen ``Z_ref``.
 
@@ -192,7 +194,30 @@ def _fit_compact_opk_transform(
         and hasattr(_lib_opk, "intaglio_aj2_opk_pass1")
         and (X_csr.nnz == 0 or float(X_csr.data.min()) > 0.0)
     )
-    if _use_fast_opk:
+    _use_gpu_opk = (
+        _use_fast_opk
+        and _gpu_tape is not None
+        and (not getattr(_gpu_tape, "_closed", True))
+        and _gpu_tape.p == P
+        and _gpu_tape.nz == X_csr.nnz
+        and (_gpu_tape.n == n_c if _gpu_active_idx is None else _gpu_tape.n == int(len(_gpu_active_idx)))
+    )
+    if _use_gpu_opk:
+        from ._cuda_backend import opk_pass1_gpu
+        d_cell.fill(0.0)
+        if _gpu_active_idx is None:
+            d_cell[:] = _gpu_tape.N
+        else:
+            d_cell[_gpu_active_idx] = _gpu_tape.N
+        inv_d_all = np.ascontiguousarray(np.where(d_cell > 0.0, 1.0 / np.maximum(d_cell, 1.0), 0.0), dtype=np.float64)
+        b_i32 = np.ascontiguousarray(b_ids, dtype=np.int32) if b_ids is not None else np.zeros(1, dtype=np.int32)
+        z_eff_c = np.ascontiguousarray(Z_eff, dtype=np.float64)
+        col_sum_r[:], col_sum_r2[:], col_nnz[:], W_buf[:], b_r_gpu = opk_pass1_gpu(
+            _gpu_tape, n_c, _gpu_active_idx, D, n_b, inv_d_all, b_i32, z_eff_c,
+        )
+        if b_r_sum is not None and b_r_gpu is not None:
+            b_r_sum[:] = b_r_gpu
+    elif _use_fast_opk:
         d_cell.fill(0.0)
         for _r0 in range(0, n_c, 16384):
             _r1 = min(n_c, _r0 + 16384)
@@ -272,7 +297,10 @@ def _fit_compact_opk_transform(
     # Exact analytical leave-one-out reference projections Z_ref_loo for unbiased OLS calibration
     Z_loo = np.zeros((n_c, D), dtype=np.float64)
     w_mean = mu_rate @ W_buf
-    if _use_fast_opk:
+    if _use_gpu_opk:
+        from ._cuda_backend import opk_pass2_gpu
+        Z_loo[:] = opk_pass2_gpu(_gpu_tape, X_csr.indptr, D, inv_d_all, W_buf, w_mean, scale_f, z_eff_c)
+    elif _use_fast_opk:
         wm_c = np.ascontiguousarray(w_mean, dtype=np.float64)
         sf_c = np.ascontiguousarray(scale_f, dtype=np.float64)
         _lib_opk.intaglio_aj2_opk_pass2(
@@ -566,12 +594,15 @@ def fit_embedding(
 ) -> IntaglioEmbedding:
     """Fit INTAGLIO's zero-tuning conditional spectral chromatin embedding.
 
-    Note: The v0.7.0 conditional spectral core runs on multi-threaded C++20/OpenMP CPU
-    regardless of ``device`` (``"auto"``, ``"cpu"``, or ``"cuda"`` are accepted cleanly).
+    ``device`` accepts ``"auto"`` (uses optional CuPy/CUDA GPU acceleration when a CUDA GPU,
+    CuPy, and VRAM are available, otherwise falls back cleanly to multi-threaded C++20/OpenMP CPU),
+    ``"cpu"`` (forces CPU), or ``"cuda"`` (requires CuPy + CUDA GPU).
     ``use_2shift`` is retained for backward API compatibility.
     """
-    del use_2shift  # v0.7.0 operates directly on raw count features with zero bin-merging heuristic
-    _ = device  # v0.7.0 runs natively on multi-threaded C++20/OpenMP CPU
+    from ._cuda_backend import validate_device
+
+    del use_2shift  # operates directly on raw count features with zero bin-merging heuristic
+    dev = validate_device(device)
 
     n_cells, n_input_leaves = dataset.X_leaf.shape
     X_csr = dataset.X_leaf.tocsr() if isinstance(dataset.X_leaf, CompactChromatinStore) else _coerce_to_csr(dataset.X_leaf, copy=False)
@@ -632,65 +663,84 @@ def fit_embedding(
     # Filter out all-zero rows before calling core (zero-count cells receive 0 coordinates cleanly)
     row_nnz = np.diff(X_csr.indptr)
     active_rows = row_nnz > 0
-    if int(np.count_nonzero(active_rows)) < 2:
-        Z_full = np.zeros((n_cells, 0), dtype=np.float64)
-        info = {"rank": 0, "columns": 0, "threshold": 0.0, "eigen": np.empty(0), "component_info": []}
-    elif bool(np.all(active_rows)):
-        Z_full, info = fit_aj2_embedding(
-            X_csr,
-            chrom=chrom_arr,
-            start=dataset.leaf_start_bp,
-            width=dataset.leaf_width_bp,
-            gc=gc_arr,
-            batch=batch_arr,
-            horizon_bp=horizon_bp,
-            max_rank=max_rank,
-            seed=seed,
+    gpu_tape = None
+    gpu_act_idx: Optional[np.ndarray] = None
+    try:
+        if int(np.count_nonzero(active_rows)) < 2:
+            if dev == "cuda":
+                from ._cuda_backend import _import_cupy
+                if _import_cupy() is None:
+                    raise RuntimeError("device='cuda' requested, but CuPy / a CUDA GPU is not available.")
+            Z_full = np.zeros((n_cells, 0), dtype=np.float64)
+            info = {"rank": 0, "columns": 0, "threshold": 0.0, "eigen": np.empty(0), "component_info": []}
+        elif bool(np.all(active_rows)):
+            Z_full, info = fit_aj2_embedding(
+                X_csr,
+                chrom=chrom_arr,
+                start=dataset.leaf_start_bp,
+                width=dataset.leaf_width_bp,
+                gc=gc_arr,
+                batch=batch_arr,
+                horizon_bp=horizon_bp,
+                max_rank=max_rank,
+                seed=seed,
+                device=dev,
+                _return_gpu_tape=not isinstance(dataset.X_leaf, CompactChromatinStore),
+            )
+            gpu_tape = info.pop("_gpu_tape", None)
+        else:
+            act_idx = np.flatnonzero(active_rows)
+            gpu_act_idx = act_idx
+            X_act = X_csr[act_idx].tocsr()
+            X_act.sort_indices()
+            b_act = batch_arr[act_idx] if batch_arr is not None else None
+            Z_act, info = fit_aj2_embedding(
+                X_act,
+                chrom=chrom_arr,
+                start=dataset.leaf_start_bp,
+                width=dataset.leaf_width_bp,
+                gc=gc_arr,
+                batch=b_act,
+                horizon_bp=horizon_bp,
+                max_rank=max_rank,
+                seed=seed,
+                device=dev,
+                _return_gpu_tape=not isinstance(dataset.X_leaf, CompactChromatinStore),
+            )
+            gpu_tape = info.pop("_gpu_tape", None)
+            Z_full = np.zeros((n_cells, Z_act.shape[1]), dtype=np.float64)
+            if Z_act.shape[1] > 0:
+                Z_full[act_idx] = Z_act
+
+        k_star = int(info.get("rank", 0))
+
+        Z_f32 = Z_full.astype(np.float32, copy=False)
+        D_out = int(Z_f32.shape[1])
+        ev_all = np.asarray(info.get("eigen", []), dtype=np.float64)
+        tau_edge = float(info.get("threshold", 0.0))
+        if "sigma_bio" in info:
+            sig_bio = np.asarray(info["sigma_bio"], dtype=np.float64)[:k_star]
+        else:
+            sig_parts = [
+                np.asarray(ci.get("sigma_bio", []), dtype=np.float64)
+                for ci in info.get("component_info", [])
+                if "sigma_bio" in ci and len(ci["sigma_bio"]) > 0
+            ]
+            k_inter = int(info.get("inter_component_rank", 0))
+            if k_inter > 0:
+                sig_parts = [np.ones(k_inter, dtype=np.float64)] + sig_parts
+            sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
+
+        opk_W, opk_b = _fit_compact_opk_transform(
+            dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr,
+            Z_f32,
+            batch_labels=batch_arr.tolist() if batch_arr is not None else None,
+            _gpu_tape=gpu_tape,
+            _gpu_active_idx=gpu_act_idx,
         )
-    else:
-        act_idx = np.flatnonzero(active_rows)
-        X_act = X_csr[act_idx].tocsr()
-        X_act.sort_indices()
-        b_act = batch_arr[act_idx] if batch_arr is not None else None
-        Z_act, info = fit_aj2_embedding(
-            X_act,
-            chrom=chrom_arr,
-            start=dataset.leaf_start_bp,
-            width=dataset.leaf_width_bp,
-            gc=gc_arr,
-            batch=b_act,
-            horizon_bp=horizon_bp,
-            max_rank=max_rank,
-            seed=seed,
-        )
-        Z_full = np.zeros((n_cells, Z_act.shape[1]), dtype=np.float64)
-        if Z_act.shape[1] > 0:
-            Z_full[act_idx] = Z_act
-
-    k_star = int(info.get("rank", 0))
-
-    Z_f32 = Z_full.astype(np.float32, copy=False)
-    D_out = int(Z_f32.shape[1])
-    ev_all = np.asarray(info.get("eigen", []), dtype=np.float64)
-    tau_edge = float(info.get("threshold", 0.0))
-    if "sigma_bio" in info:
-        sig_bio = np.asarray(info["sigma_bio"], dtype=np.float64)[:k_star]
-    else:
-        sig_parts = [
-            np.asarray(ci.get("sigma_bio", []), dtype=np.float64)
-            for ci in info.get("component_info", [])
-            if "sigma_bio" in ci and len(ci["sigma_bio"]) > 0
-        ]
-        k_inter = int(info.get("inter_component_rank", 0))
-        if k_inter > 0:
-            sig_parts = [np.ones(k_inter, dtype=np.float64)] + sig_parts
-        sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
-
-    opk_W, opk_b = _fit_compact_opk_transform(
-        dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr,
-        Z_f32,
-        batch_labels=batch_arr.tolist() if batch_arr is not None else None,
-    )
+    finally:
+        if gpu_tape is not None:
+            gpu_tape.close()
     doublet_z = _compute_diploid_collision_score(dataset.cell_collisions, dataset.cell_nfrag)
     S_diag = np.zeros((n_cells, D_out), dtype=np.float32)
     tr_S = np.zeros((n_cells,), dtype=np.float32)

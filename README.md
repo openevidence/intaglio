@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.7
+# INTAGLIO v0.14.8
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,24 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.14.8
+
+- **Single-pass C++20/OpenMP CSR admission (`src/intaglio/csrc/intaglio_aj2.hpp`, `fragments.py`):** Validates canonical integer-count CSR matrices and computes exact row/column count moments in one C++20 pass (`intaglio_aj2_admit_moments` + `intaglio_aj2_admit_assign`, zero caller mutation, portable baseline flags, capped scratch memory, full 64-bit `indptr`), cutting `from_tile_matrix()` wall time 8.6x on BMMC 69k (6.07 -> 0.70 s, -1934 MB admission RAM) and 3.6x on Cusanovich 45k (9.21 -> 2.54 s, -3593 MB admission RAM) with bit-exact 0.0 CPU drift.
+- **Optional CUDA GPU acceleration (`device="auto"|"cpu"|"cuda"`, `src/intaglio/_cuda_backend.py`, `src/intaglio/csrc/intaglio_cuda.cu`):** Fulfills `device` on `Intaglio` and `fit_embedding()` with an optional CuPy/NVRTC bit-packed 64-bit-pointer GPU tape (`--fmad=false`) plugged directly beneath INTAGLIO's unchanged conditional spectral eigensolver and OPK projection (installable via `pip install intaglio-atac[cuda]`, zero build-time CUDA or mandatory GPU dependency). On a single NVIDIA L4 GPU, cuts end-to-end `from_tile_matrix() + fit_embedding()` wall 4.03x on BMMC 69k (284.44 -> 70.61 s, -1817 MB host RAM) and 4.48x on Cusanovich 45k (353.30 -> 78.80 s, -3858 MB host RAM) at 1.000000 15-NN Jaccard parity, 0.0 fixed-GPU repeat bit difference, and 0.0 MB retained CuPy pool memory after return.
+- **Zero new open constants & full null calibration on CPU and GPU:** Preserves 16 open audited constants unchanged, 0 false calls across all 5 null classes on both CPU and NVIDIA L4 GPU (including 2,000, 16,000, and 70,000-cell structureless nulls), silent CPU fallback under `device="auto"` when CuPy, a GPU, VRAM, or the 2^24 count envelope is unavailable, and explicit `RuntimeError` when `device="cuda"` cannot run on GPU.
+
+| Paired benchmark (3-run mean, fresh OS subprocesses) | v0.14.7 | v0.14.8 | Change |
+|---|---:|---:|---|
+| BMMC 69k tile-matrix admission CPU wall (s) | 6.07 | 0.70 | 8.62x faster (exact 0.0 CPU drift) |
+| BMMC 69k tile-matrix admission RSS (MB) | 6064.8 | 4130.8 | -1934.0 MB lower admission RAM |
+| Cusanovich 45k tile-matrix admission CPU wall (s) | 9.21 | 2.54 | 3.63x faster (exact 0.0 CPU drift) |
+| Cusanovich 45k tile-matrix admission RSS (MB) | 11149.4 | 7556.4 | -3593.0 MB lower admission RAM |
+| BMMC 69k end-to-end NVIDIA L4 wall (s) | 284.44 | 70.61 | 4.03x faster vs v0.14.7 CPU (Jaccard 1.000000) |
+| BMMC 69k end-to-end NVIDIA L4 host RSS (MB) | 6489.8 | 4672.5 | -1817.4 MB (-28.0% lower host RAM) |
+| Cusanovich 45k end-to-end NVIDIA L4 wall (s) | 353.30 | 78.80 | 4.48x faster vs v0.14.7 CPU (Jaccard 1.000000) |
+| Cusanovich 45k end-to-end NVIDIA L4 host RSS (MB) | 12344.0 | 8486.2 | -3857.8 MB (-31.3% lower host RAM) |
+| 70,000-cell structureless null rank (CPU & L4 GPU) | 0 | 0 | exact 0 spurious dimensions |
 
 ## What's new in v0.14.7
 
@@ -643,7 +661,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.7},
+  version = {0.14.8},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

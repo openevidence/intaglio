@@ -330,7 +330,13 @@ def _transpose_csr(lib, A: sp.csr_matrix) -> sp.csr_matrix:
     return _make_csr_i64(cx, ci, cp, (p, n))
 
 
-def _m24(lib, A: sp.csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
+def _is_gpu_view(A: Any) -> bool:
+    return hasattr(A, "tape") and hasattr(A, "m24")
+
+
+def _m24(lib, A: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if _is_gpu_view(A):
+        return A.m24()
     n = A.shape[0]
     s2 = np.empty(n, dtype=np.float64)
     s4 = np.empty(n, dtype=np.float64)
@@ -339,7 +345,9 @@ def _m24(lib, A: sp.csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
     return s2, s4
 
 
-def _rowsums(lib, A: sp.csr_matrix, w2: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _rowsums(lib, A: Any, w2: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    if _is_gpu_view(A):
+        return A.rowsums(w2)
     n = A.shape[0]
     s = np.empty(n, dtype=np.float64)
     q = np.empty(n, dtype=np.float64)
@@ -348,14 +356,19 @@ def _rowsums(lib, A: sp.csr_matrix, w2: np.ndarray) -> Tuple[np.ndarray, np.ndar
     return s, q
 
 
-def _weighted_inplace(lib, A: sp.csr_matrix, r: np.ndarray, c: np.ndarray) -> sp.csr_matrix:
+def _weighted_inplace(lib, A: Any, r: np.ndarray, c: np.ndarray) -> Any:
+    if _is_gpu_view(A):
+        A.set_weights(r, c)
+        return A
     rc = np.ascontiguousarray(r, dtype=np.float32)
     cc = np.ascontiguousarray(c, dtype=np.float32)
     lib.intaglio_aj2_rowweight(A.shape[0], *_csr_ptrs(A), *_ptr(rc, cc))
     return A
 
 
-def _mm_f64(lib, X: sp.csr_matrix, R: np.ndarray) -> np.ndarray:
+def _mm_f64(lib, X: Any, R: np.ndarray) -> np.ndarray:
+    if _is_gpu_view(X):
+        return X.mm_f64(R)
     Rc = np.ascontiguousarray(R, dtype=np.float64)
     n, p = X.shape
     out = np.empty((n, Rc.shape[1]), dtype=np.float64)
@@ -404,8 +417,10 @@ def _coord_order(cov: Dict[str, Any]) -> np.ndarray:
     return pos
 
 
-def _content_hashes(lib, Y: sp.csr_matrix, cov: Dict[str, Any]) -> np.ndarray:
+def _content_hashes(lib, Y: Any, cov: Dict[str, Any]) -> np.ndarray:
     rank = _coord_order(cov).astype(np.int32)
+    if _is_gpu_view(Y):
+        return Y.tape.content_hashes(rank)
     out = np.empty(Y.shape[0], dtype=np.uint64)
     lib.intaglio_aj2_content(Y.shape[0], *_csr_ptrs(Y), *_ptr(rank, out))
     return out
@@ -953,10 +968,15 @@ class _SpectralBase:
         self.info: Dict[str, Any] = {}
 
         p = X.shape[1]
-        m_col = np.empty(p, dtype=np.float64)
-        q_col = np.empty(p, dtype=np.float64)
-        self.N_tot = N_tot = np.empty(n, dtype=np.float64)
-        lib.intaglio_aj2_col_stats(n, p, *_csr_ptrs(X), *_ptr(m_col, q_col, N_tot))
+        if _is_gpu_view(Y):
+            m_col = Y.tape.M
+            q_col = Y.tape.M2
+            self.N_tot = N_tot = Y.tape.N
+        else:
+            m_col = np.empty(p, dtype=np.float64)
+            q_col = np.empty(p, dtype=np.float64)
+            self.N_tot = N_tot = np.empty(n, dtype=np.float64)
+            lib.intaglio_aj2_col_stats(n, p, *_csr_ptrs(X), *_ptr(m_col, q_col, N_tot))
         inv_m = np.divide(1.0, m_col, out=np.zeros_like(m_col), where=m_col > 0.0)
         self.w = w = np.sqrt(np.divide(np.maximum(0.0, 1.0 - inv_m), q_col, out=np.zeros_like(q_col), where=q_col > 0.0))
 
@@ -980,16 +1000,25 @@ class _SpectralBase:
         _weighted_inplace(lib, Y, s, w)
         _weighted_inplace(lib, C, w, s)
 
-        self.mass = np.empty(p, dtype=np.float64)
-        self.pair_mass = np.empty(p, dtype=np.float64)
-        rc = lib.intaglio_aj2_bp_pairs(p, int(C.indptr.ctypes.data), int(C.data.ctypes.data), *_ptr(self.mass, self.pair_mass))
-        if rc != 0:
-            raise RuntimeError("intaglio_aj2_bp_pairs failed.")
-
-        self.QY = M = _mm_f64(lib, C, Q)
-        self.J = np.column_stack([Q, L])
-        self.H = np.column_stack([M, F])
-        self.pk = _Collision(lib, C)
+        if _is_gpu_view(C):
+            c_meas = C.measures(pairs=True)
+            self.mass = c_meas[0]
+            self.pair_mass = c_meas[2]
+            from ._cuda_backend import CudaCollision
+            self.QY = M = _mm_f64(lib, C, Q)
+            self.J = np.column_stack([Q, L])
+            self.H = np.column_stack([M, F])
+            self.pk = CudaCollision(C.tape)
+        else:
+            self.mass = np.empty(p, dtype=np.float64)
+            self.pair_mass = np.empty(p, dtype=np.float64)
+            rc = lib.intaglio_aj2_bp_pairs(p, int(C.indptr.ctypes.data), int(C.data.ctypes.data), *_ptr(self.mass, self.pair_mass))
+            if rc != 0:
+                raise RuntimeError("intaglio_aj2_bp_pairs failed.")
+            self.QY = M = _mm_f64(lib, C, Q)
+            self.J = np.column_stack([Q, L])
+            self.H = np.column_stack([M, F])
+            self.pk = _Collision(lib, C)
 
         var = self._moments()
         if self.info.get("degenerate"):
@@ -1033,13 +1062,19 @@ class _SpectralBase:
         d_hh = np.sqrt(np.maximum(np.diag(self.HH), 0.0))
         Jc = np.ascontiguousarray(J, dtype=np.float64)
         Hc = np.ascontiguousarray(H, dtype=np.float64)
-        self.lib.intaglio_aj2_refresh(self.Y.shape[0], self.Y.shape[1], J.shape[1], *_csr_ptrs(self.Y), *_ptr(Jc, Hc, d_hh, res))
+        if _is_gpu_view(self.Y):
+            self.Y.refresh(self.lib, Jc, Hc, d_hh, res)
+        else:
+            self.lib.intaglio_aj2_refresh(self.Y.shape[0], self.Y.shape[1], J.shape[1], *_csr_ptrs(self.Y), *_ptr(Jc, Hc, d_hh, res))
         lev = _norm_rows(Q)
         self.diag = np.divide(res, 1.0 - lev, out=np.zeros_like(lev), where=lev < 1.0 - np.finfo(float).eps)
 
         a = self.mass + np.einsum("ij,ij->i", H, H @ self.JJ - 2.0 * K)
         d_jj = np.sqrt(np.maximum(np.diag(self.JJ), 0.0))
-        self.lib.intaglio_aj2_refresh(self.C.shape[0], self.C.shape[1], H.shape[1], *_csr_ptrs(self.C), *_ptr(Hc, Jc, d_jj, a))
+        if _is_gpu_view(self.C):
+            self.C.refresh(self.lib, Hc, Jc, d_jj, a)
+        else:
+            self.lib.intaglio_aj2_refresh(self.C.shape[0], self.C.shape[1], H.shape[1], *_csr_ptrs(self.C), *_ptr(Hc, Jc, d_jj, a))
         self.share = np.divide(a, self.mass, out=np.zeros_like(a), where=self.mass > 0.0)
         self.atoms = np.where(self.mass > 0.0, self.share * np.sqrt(self.pair_mass), a)
         m_pos = self.atoms[self.atoms > 0.0]
@@ -1230,17 +1265,22 @@ def _signed_horizon_edge(
     k_cap = max(2, min(int(lengths.max()), max_k_h))
     widths = [1 << i for i in range((k_cap - 1).bit_length() + 1) if (1 << i) <= k_cap] or [1]
 
+    use_gpu = _is_gpu_view(base.C)
     best = -math.inf
     found = False
     for k_w in widths:
-        work = np.zeros(6, dtype=np.int64)
-        r_out = np.zeros(5, dtype=np.float64)
-        err = lib.intaglio_aj2_translated(
-            n, B_qy.shape[1], len(parts) - 1, k_w,
-            *_ptr(parts, ptr_ord, idx_ord), *_csr_ptrs(base.C), *_ptr(a_r, B_qy, g_r, work, r_out),
-        )
-        if err != 0:
-            raise RuntimeError(f"intaglio_aj2_translated failed with code {err}.")
+        if use_gpu:
+            from ._cuda_backend import translated_gpu_slabs
+            work, r_out = translated_gpu_slabs(lib, n, parts, k_w, ptr_ord, idx_ord, base.C, a_r, B_qy, g_r)
+        else:
+            work = np.zeros(6, dtype=np.int64)
+            r_out = np.zeros(5, dtype=np.float64)
+            err = lib.intaglio_aj2_translated(
+                n, B_qy.shape[1], len(parts) - 1, k_w,
+                *_ptr(parts, ptr_ord, idx_ord), *_csr_ptrs(base.C), *_ptr(a_r, B_qy, g_r, work, r_out),
+            )
+            if err != 0:
+                raise RuntimeError(f"intaglio_aj2_translated failed with code {err}.")
         if work[1] > 0 and r_out[1] > best:
             best = float(r_out[1])
             found = True
@@ -1271,38 +1311,55 @@ def _signed_horizon_edge(
     lev0 = _norm_rows(Q0)
     share_c = np.ascontiguousarray(base.share, dtype=np.float64)
 
-    roots_signed: List[float] = []
-    v_draw = np.empty_like(base.C.data)
-    for j_draw in range(4):
-        phase = j_draw / 4.0
-        nonce = int(seed + 17 + 99991 * j_draw)
-        m_blk = np.floor(z_pos + phase).astype(np.int64)
-        changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
-        h_blk = np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32)
+    if use_gpu:
+        from ._cuda_backend import lead4_signed_gpu
+        blocks_4: List[np.ndarray] = []
+        nonces_4: List[int] = []
+        seeds_4: List[int] = []
+        for j_draw in range(4):
+            phase = j_draw / 4.0
+            nonces_4.append(int(seed + 17 + 99991 * j_draw))
+            seeds_4.append(int(seed + 7919 + 104729 * j_draw))
+            m_blk = np.floor(z_pos + phase).astype(np.int64)
+            changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
+            blocks_4.append(np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32))
+        roots_signed = lead4_signed_gpu(
+            base.Y.tape, prior, hashes, blocks_4, nonces_4,
+            row_mass, Q0, lev0, share_c, seeds_4, width, steps,
+        )
+    else:
+        roots_signed = []
+        v_draw = np.empty_like(base.C.data)
+        for j_draw in range(4):
+            phase = j_draw / 4.0
+            nonce = int(seed + 17 + 99991 * j_draw)
+            m_blk = np.floor(z_pos + phase).astype(np.int64)
+            changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
+            h_blk = np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32)
 
-        lib.intaglio_aj2_draw(f, *_csr_ptrs(base.C), *_ptr(hashes, h_blk), nonce, int(v_draw.ctypes.data))
-        C_s = _make_csr_i64(v_draw, base.C.indices, base.C.indptr, base.C.shape)
-        pk_s = _Collision(lib, C_s, ix=base.pk.ix, sptr=base.pk.sptr, tmp=base.pk.tmp)
-        pk_s.one = share_c
-        pk_s._has_w = True
-        R0 = np.column_stack([pk_s.one_col(col) for col in Q0.T])
-        v0 = row_mass + np.einsum("ij,ij->i", Q0, Q0 @ (Q0.T @ R0) - 2.0 * R0)
-        D_s = np.divide(v0, 1.0 - lev0, out=np.zeros_like(v0), where=lev0 < 1.0 - np.finfo(float).eps)
+            lib.intaglio_aj2_draw(f, *_csr_ptrs(base.C), *_ptr(hashes, h_blk), nonce, int(v_draw.ctypes.data))
+            C_s = _make_csr_i64(v_draw, base.C.indices, base.C.indptr, base.C.shape)
+            pk_s = _Collision(lib, C_s, ix=base.pk.ix, sptr=base.pk.sptr, tmp=base.pk.tmp)
+            pk_s.one = share_c
+            pk_s._has_w = True
+            R0 = np.column_stack([pk_s.one_col(col) for col in Q0.T])
+            v0 = row_mass + np.einsum("ij,ij->i", Q0, Q0 @ (Q0.T @ R0) - 2.0 * R0)
+            D_s = np.divide(v0, 1.0 - lev0, out=np.zeros_like(v0), where=lev0 < 1.0 - np.finfo(float).eps)
 
-        def _apply_s(U_in: np.ndarray) -> np.ndarray:
-            Rm = _subtract_Q(prior.Q, U_in)
-            Vm = _subtract_Q(Q0, prior.T[:, None] * Rm)
-            Gm = np.column_stack([pk_s.one_col(col) for col in Vm.T])
-            Hm = _subtract_Q(Q0, Gm - D_s[:, None] * Vm)
-            out = _subtract_Q(prior.Q, prior.T[:, None] * Hm)
-            if prior.amplitude > 0.0:
-                out = out + prior.b[:, None] * (prior.amplitude * (prior.b @ U_in))
-            return out
+            def _apply_s(U_in: np.ndarray) -> np.ndarray:
+                Rm = _subtract_Q(prior.Q, U_in)
+                Vm = _subtract_Q(Q0, prior.T[:, None] * Rm)
+                Gm = np.column_stack([pk_s.one_col(col) for col in Vm.T])
+                Hm = _subtract_Q(Q0, Gm - D_s[:, None] * Vm)
+                out = _subtract_Q(prior.Q, prior.T[:, None] * Hm)
+                if prior.amplitude > 0.0:
+                    out = out + prior.b[:, None] * (prior.amplitude * (prior.b @ U_in))
+                return out
 
-        rec = _leading_eig(_apply_s, prior.Q, n, int(seed + 7919 + 104729 * j_draw), width, steps)
-        roots_signed.append(float(rec["root"]))
-        del C_s, pk_s
-    del v_draw
+            rec = _leading_eig(_apply_s, prior.Q, n, int(seed + 7919 + 104729 * j_draw), width, steps)
+            roots_signed.append(float(rec["root"]))
+            del C_s, pk_s
+        del v_draw
 
     edge = max(roots_signed)
     threshold = edge + pad
@@ -1459,8 +1516,13 @@ def fit_aj2_embedding(
     horizon_bp: Optional[int] = None,
     max_rank: Optional[int] = None,
     seed: int = 0,
+    device: str = "auto",
+    _return_gpu_tape: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Run the complete INTAGLIO v0.7.0 conditional spectral core on a raw integer count matrix."""
+    """Run the complete INTAGLIO conditional spectral core on a raw integer count matrix."""
+    from ._cuda_backend import CudaMatrixView, support_factors_forest, try_create_cuda_tape, validate_device
+
+    dev = validate_device(device)
     t0 = time.perf_counter()
     lib = _require_lib()
     X = _validate_and_canonicalize(X_in)
@@ -1493,62 +1555,112 @@ def fit_aj2_embedding(
     if cov_q["batch"] is not None:
         cov_q["batch"] = cov_q["batch"][src]
 
-    Y_all, C_all = _measure_units(lib, X_q)
-    subsets = _support_factors(lib, Y_all, C_all)
+    want_gpu = dev in ("auto", "cuda")
+    req_gpu = (dev == "cuda")
+    retained_gpu_tape = None
+    if want_gpu:
+        probe_tape = try_create_cuda_tape(lib, X_q, require=req_gpu)
+        use_gpu_mode = probe_tape is not None
+    else:
+        probe_tape = None
+        use_gpu_mode = False
+
     n_q = X_q.shape[0]
-    single_full = (len(subsets) == 1 and len(subsets[0]) == n_q)
-    if not single_full:
-        # Release Y_all and C_all BEFORE building per-component X0, Y0, C0 (saves 4-8 GB peak RSS on multi-component atlases!)
-        del Y_all, C_all
+    if use_gpu_mode:
+        subsets = support_factors_forest(lib, X_q)
+        single_full = (len(subsets) == 1 and len(subsets[0]) == n_q)
+        if not single_full and probe_tape is not None:
+            probe_tape.close()
+            probe_tape = None
+    else:
+        Y_all, C_all = _measure_units(lib, X_q)
+        subsets = _support_factors(lib, Y_all, C_all)
+        single_full = (len(subsets) == 1 and len(subsets[0]) == n_q)
+        if not single_full:
+            del Y_all, C_all
+
     parts: List[Tuple[np.ndarray, np.ndarray, Dict[str, Any]]] = []
     p_q = X_q.shape[1]
-    for idx in subsets:
-        if single_full:
-            X0, Y0, C0, c0 = X_q, Y_all, C_all, cov_q
-            del Y_all, C_all
-        else:
-            idx_i32 = np.ascontiguousarray(idx, dtype=np.int32)
-            # Determine active feature columns strictly in rows idx_i32 without copying X_q[idx] twice!
-            col_hit = np.zeros(p_q, dtype=bool)
-            rp_q = X_q.indptr
-            ri_q = X_q.indices
-            for r_id in idx_i32:
-                s0_r, s1_r = int(rp_q[r_id]), int(rp_q[r_id + 1])
-                if s1_r > s0_r:
-                    col_hit[ri_q[s0_r:s1_r]] = True
-            keys = np.flatnonzero(col_hit)
-            col_remap = np.full(p_q, -1, dtype=np.int32)
-            col_remap[keys] = np.arange(keys.size, dtype=np.int32)
-            rp_0 = np.empty(idx_i32.size + 1, dtype=np.int64)
-            lib.intaglio_aj2_submatrix_count(
-                idx_i32.size, int(idx_i32.ctypes.data),
-                int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data),
-                int(col_remap.ctypes.data), int(rp_0.ctypes.data),
-            )
-            nnz_0 = int(rp_0[idx_i32.size])
-            ri_0 = np.empty(nnz_0, dtype=np.int32)
-            rx_0 = np.empty(nnz_0, dtype=np.float32)
-            lib.intaglio_aj2_submatrix_fill(
-                idx_i32.size, int(idx_i32.ctypes.data),
-                int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data), int(X_q.data.ctypes.data),
-                int(col_remap.ctypes.data), 0,
-                int(rp_0.ctypes.data), int(ri_0.ctypes.data), int(rx_0.ctypes.data),
-            )
-            X0 = _make_csr_i64(rx_0, ri_0, rp_0, (idx_i32.size, keys.size))
-            del col_hit, col_remap
-            Y0, C0 = _measure_units(lib, X0)
-            c0 = {
-                "chrom": cov_q["chrom"][keys],
-                "start": cov_q["start"][keys],
-                "width": cov_q["width"][keys],
-                "gc": None if cov_q["gc"] is None else cov_q["gc"][keys],
-                "batch": None if cov_q["batch"] is None else cov_q["batch"][idx],
-            }
-        Z_sub, info_sub = _fit_component(lib, X0, Y0, C0, c0, seed, horizon_bp, max_rank=max_rank)
-        if "raw_response" in info_sub:
-            del info_sub["raw_response"]
-        parts.append((idx, Z_sub, info_sub))
-        del X0, Y0, C0
+    try:
+        for idx in subsets:
+            comp_tape = None
+            if single_full:
+                if use_gpu_mode and probe_tape is not None:
+                    comp_tape = probe_tape
+                    probe_tape = None
+                    X0 = X_q
+                    Y0 = CudaMatrixView(comp_tape, rev=False)
+                    C0 = CudaMatrixView(comp_tape, rev=True)
+                    c0 = cov_q
+                else:
+                    X0, Y0, C0, c0 = X_q, Y_all, C_all, cov_q
+                    del Y_all, C_all
+            else:
+                idx_i32 = np.ascontiguousarray(idx, dtype=np.int32)
+                col_hit = np.zeros(p_q, dtype=bool)
+                rp_q = X_q.indptr
+                ri_q = X_q.indices
+                for r_id in idx_i32:
+                    s0_r, s1_r = int(rp_q[r_id]), int(rp_q[r_id + 1])
+                    if s1_r > s0_r:
+                        col_hit[ri_q[s0_r:s1_r]] = True
+                keys = np.flatnonzero(col_hit)
+                col_remap = np.full(p_q, -1, dtype=np.int32)
+                col_remap[keys] = np.arange(keys.size, dtype=np.int32)
+                rp_0 = np.empty(idx_i32.size + 1, dtype=np.int64)
+                lib.intaglio_aj2_submatrix_count(
+                    idx_i32.size, int(idx_i32.ctypes.data),
+                    int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data),
+                    int(col_remap.ctypes.data), int(rp_0.ctypes.data),
+                )
+                nnz_0 = int(rp_0[idx_i32.size])
+                ri_0 = np.empty(nnz_0, dtype=np.int32)
+                rx_0 = np.empty(nnz_0, dtype=np.float32)
+                lib.intaglio_aj2_submatrix_fill(
+                    idx_i32.size, int(idx_i32.ctypes.data),
+                    int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data), int(X_q.data.ctypes.data),
+                    int(col_remap.ctypes.data), 0,
+                    int(rp_0.ctypes.data), int(ri_0.ctypes.data), int(rx_0.ctypes.data),
+                )
+                X0 = _make_csr_i64(rx_0, ri_0, rp_0, (idx_i32.size, keys.size))
+                del col_hit, col_remap
+                if use_gpu_mode:
+                    comp_tape = try_create_cuda_tape(lib, X0, require=req_gpu)
+                if comp_tape is not None:
+                    Y0 = CudaMatrixView(comp_tape, rev=False)
+                    C0 = CudaMatrixView(comp_tape, rev=True)
+                else:
+                    Y0, C0 = _measure_units(lib, X0)
+                c0 = {
+                    "chrom": cov_q["chrom"][keys],
+                    "start": cov_q["start"][keys],
+                    "width": cov_q["width"][keys],
+                    "gc": None if cov_q["gc"] is None else cov_q["gc"][keys],
+                    "batch": None if cov_q["batch"] is None else cov_q["batch"][idx],
+                }
+            try:
+                Z_sub, info_sub = _fit_component(lib, X0, Y0, C0, c0, seed, horizon_bp, max_rank=max_rank)
+            except Exception:
+                if comp_tape is not None:
+                    comp_tape.close()
+                raise
+            if "raw_response" in info_sub:
+                del info_sub["raw_response"]
+            parts.append((idx, Z_sub, info_sub))
+            if comp_tape is not None:
+                if _return_gpu_tape and same and single_full:
+                    retained_gpu_tape = comp_tape
+                else:
+                    comp_tape.close()
+            del X0, Y0, C0
+    except Exception:
+        if probe_tape is not None:
+            probe_tape.close()
+        if retained_gpu_tape is not None:
+            retained_gpu_tape.close()
+        raise
+    if probe_tape is not None:
+        probe_tape.close()
 
     # Inter-block significance test directly on the fitted blocks (`subsets` from _support_factors).
     # Fast-path: when len(subsets) <= 1 there is <= 1 fitted block (zero extra work or RAM on connected atlases!).
@@ -1708,4 +1820,6 @@ def fit_aj2_embedding(
         "inter_component_rank": k_inter,
         "component_info": [p_i[2] for p_i in parts],
         "elapsed": time.perf_counter() - t0,
+        "backend": "cuda" if use_gpu_mode else "cpu",
+        **({"_gpu_tape": retained_gpu_tape} if (_return_gpu_tape and retained_gpu_tape is not None) else {}),
     }

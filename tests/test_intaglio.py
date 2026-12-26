@@ -2915,9 +2915,9 @@ def test_v070_conditional_spectral_core_and_gate2_invariants(tmp_path):
     nn_h = NearestNeighbors(n_neighbors=11, metric="cosine").fit(Zh).kneighbors(Zh, return_distance=False)[:, 1:]
     assert float(np.mean(yh[nn_h] == yh[:, None])) == 1.0
 
-    # 5. End-to-end fit_embedding + save/load + transform + CompactChromatinStore + device='cuda' CPU-safe
+    # 5. End-to-end fit_embedding + save/load + transform + CompactChromatinStore + device='auto' CPU-safe
     ds_h = intaglio.from_tile_matrix(Xh, ch2k.tolist(), st2k, wi2k)
-    emb = intaglio.fit_embedding(ds_h, device="cuda", seed=0)
+    emb = intaglio.fit_embedding(ds_h, device="auto", seed=0)
     assert emb.k_star == 1 and emb.rank == 2
     p_npz = emb.save(tmp_path / "v070_emb")
     emb2 = intaglio.IntaglioEmbedding.load(p_npz)

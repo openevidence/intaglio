@@ -844,6 +844,7 @@ def ingest_samples(
 def _estimate_noise_variance_function(
     X_csr: sp.csr_matrix,
     bio_var_j: Optional[np.ndarray] = None,
+    precomputed: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, float]:
     """Estimate the empirical count noise variance function V(mu) = (a0 + a1 * mu) * mu in O(nnz).
 
@@ -860,13 +861,27 @@ def _estimate_noise_variance_function(
     n_cells, n_feat = X_csr.shape
     if n_cells < 4 or n_feat < 4 or X_csr.nnz < 20:
         return 1.0, 0.0
-    ni = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
-    cj = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
-    S = float(cj.sum())
-    if S <= 0.0:
-        return 1.0, 0.0
-    pi = cj / S
-    if isinstance(X_csr, CompactChromatinStore):
+    if precomputed is not None:
+        ni, u4 = precomputed
+        cj = np.ascontiguousarray(u4[:, 0], dtype=np.float64)
+        nnz_j = u4[:, 1].astype(np.int64)
+        s_x2 = np.ascontiguousarray(u4[:, 2], dtype=np.float64)
+        s_nx = np.ascontiguousarray(u4[:, 3], dtype=np.float64)
+        S = float(cj.sum())
+        if S <= 0.0:
+            return 1.0, 0.0
+        pi = cj / S
+        s_xmu = pi * s_nx
+    else:
+        ni = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+        cj = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
+        S = float(cj.sum())
+        if S <= 0.0:
+            return 1.0, 0.0
+        pi = cj / S
+    if precomputed is not None:
+        pass
+    elif isinstance(X_csr, CompactChromatinStore):
         s_x2 = np.zeros(n_feat, dtype=np.float64)
         s_nx = np.zeros(n_feat, dtype=np.float64)
         nnz_j = np.zeros(n_feat, dtype=np.int64)
@@ -997,6 +1012,53 @@ def _coerce_to_csr(X: Any, *, copy: bool = True, chunk_rows: int = 4096) -> sp.c
     return sp.csr_matrix(X)
 
 
+def _try_fast_admit_csr(X: Any) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Fast 1-pass C++20 validation + count-moment admission for canonical float32/int32 CSRs.
+
+    Returns ``(ni, u4, rp64, ji32)`` without mutating ``X`` or copying ``X.data``; returns
+    ``None`` for any non-canonical, non-CSR, non-int32/float32, empty, out-of-range (>2^24),
+    or invalid input so the standard full-validation path handles it identically.
+    """
+    if not sp.isspmatrix_csr(X) or X.dtype not in (np.dtype("int32"), np.dtype("float32")):
+        return None
+    r, j, x = X.indptr, X.indices, X.data
+    n, p = X.shape
+    if (
+        min(n, p) <= 0
+        or (n + p > np.iinfo(np.int32).max)
+        or r.dtype not in (np.int32, np.int64)
+        or j.dtype not in (np.int32, np.int64)
+        or any(not (arr.flags.c_contiguous and arr.flags.aligned) for arr in (r, j, x))
+        or r.size != n + 1
+        or int(r[0]) != 0
+        or int(r[-1]) != j.size
+        or j.size != x.size
+        or bool(np.any(r[1:] < r[:-1]))
+    ):
+        return None
+    lib = get_native_lib()
+    if lib is None or not hasattr(lib, "intaglio_aj2_admit_moments") or not hasattr(lib, "intaglio_aj2_admit_assign"):
+        return None
+    if j.dtype == np.int64:
+        if j.size > 0 and (int(j.min()) < 0 or int(j.max()) >= p):
+            return None
+        j32 = np.ascontiguousarray(j, dtype=np.int32)
+    else:
+        j32 = j
+    r64 = r if r.dtype == np.int64 else np.ascontiguousarray(r, dtype=np.int64)
+    u4 = np.empty((p, 4), dtype=np.float64)
+    ni = np.empty(n, dtype=np.float64)
+    rc = int(lib.intaglio_aj2_admit_moments(
+        1 if X.dtype.kind == "f" else 0,
+        n, p,
+        int(r64.ctypes.data), int(j32.ctypes.data), int(x.ctypes.data),
+        int(u4.ctypes.data), int(ni.ctypes.data),
+    ))
+    if rc != 0:
+        return None
+    return ni, u4, r64, j32
+
+
 def from_tile_matrix(
     X: Any,
     chroms_per_feature: Sequence[str],
@@ -1013,6 +1075,107 @@ def from_tile_matrix(
     Backed sparse inputs are materialized into an in-memory CSR matrix via ``.to_memory()``
     rather than streamed out-of-core; backed dense datasets are read in row chunks into CSR.
     """
+    fast = _try_fast_admit_csr(X)
+    if fast is not None:
+        ni_in, u4_in, rp_in64, ji_in32 = fast
+        n_cells, n_feat = X.shape
+        bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str) if barcodes is None else np.asarray(barcodes, dtype=str)
+        chr_arr = np.asarray(chroms_per_feature, dtype=str)
+        st_arr = np.asarray(starts_per_feature, dtype=np.int64)
+        wd_arr = np.asarray(widths_per_feature, dtype=np.int32)
+        gc_arr = np.full(n_feat, 0.5, dtype=np.float32) if feature_gc is None else np.asarray(feature_gc, dtype=np.float32)
+
+        count_fano, count_disp_slope = _estimate_noise_variance_function(X, precomputed=(ni_in, u4_in))
+        inv_fano = 1.0 / count_fano
+
+        col_tot = u4_in[:, 0]
+        keep = col_tot >= min_leaf_count
+        if not np.any(keep):
+            keep = col_tot > 0
+
+        chr_arr = chr_arr[keep]
+        st_arr = st_arr[keep]
+        wd_arr = wd_arr[keep]
+        gc_arr = gc_arr[keep]
+
+        uniq_chroms = sorted(set(chr_arr.tolist()), key=lambda s: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", s)))
+        chr_to_id = {c: i for i, c in enumerate(uniq_chroms)}
+        cid_arr = np.array([chr_to_id[c] for c in chr_arr], dtype=np.int32)
+
+        order = np.lexsort((wd_arr, st_arr, cid_arr))
+        source_col_idx = np.flatnonzero(keep)[order].astype(np.int32)
+        lib_ftm = get_native_lib()
+        col_remap = np.full(n_feat, -1, dtype=np.int32)
+        col_remap[source_col_idx] = np.arange(source_col_idx.size, dtype=np.int32)
+        rp_out = np.empty(n_cells + 1, dtype=np.int64)
+        lib_ftm.intaglio_aj2_submatrix_count(
+            n_cells, 0,
+            int(rp_in64.ctypes.data), int(ji_in32.ctypes.data),
+            int(col_remap.ctypes.data), int(rp_out.ctypes.data),
+        )
+        nnz_out = int(rp_out[n_cells])
+        ri_out = np.empty(nnz_out, dtype=np.int32)
+        rx_out = np.empty(nnz_out, dtype=np.float32)
+        ni_kept = np.empty(n_cells, dtype=np.float64)
+        rc_asg = int(lib_ftm.intaglio_aj2_admit_assign(
+            1 if X.dtype.kind == "f" else 0,
+            n_cells, int(source_col_idx.size),
+            int(rp_in64.ctypes.data), int(ji_in32.ctypes.data), int(X.data.ctypes.data),
+            int(col_remap.ctypes.data), int(rp_out.ctypes.data),
+            int(ri_out.ctypes.data), int(rx_out.ctypes.data), int(ni_kept.ctypes.data),
+        ))
+        if rc_asg == 0:
+            if nnz_out <= np.iinfo(np.int32).max:
+                X_csr = sp.csr_matrix((rx_out, ri_out, rp_out.astype(np.int32)), shape=(n_cells, source_col_idx.size), copy=False)
+            else:
+                X_csr = sp.csr_matrix((n_cells, source_col_idx.size), dtype=np.float32)
+                X_csr.data = rx_out
+                X_csr.indices = ri_out
+                X_csr.indptr = rp_out
+            X_csr.has_canonical_format = True
+            cid_arr = cid_arr[order]
+            st_arr = st_arr[order].astype(np.int64)
+            wd_arr = wd_arr[order].astype(np.int32)
+            gc_arr = gc_arr[order].astype(np.float32)
+            chrom_lengths = {}
+            for i, c in enumerate(uniq_chroms):
+                m = cid_arr == i
+                chrom_lengths[c] = int((st_arr[m] + wd_arr[m].astype(np.int64)).max()) if np.any(m) else 0
+            cell_nfrag = ni_kept * inv_fano
+            med_w = int(np.median(wd_arr)) if wd_arr.size > 0 else 256
+            physics = FragmentPhysics(
+                nfr_mode_bp=float(min(med_w // 2, 60)),
+                nfr_upper_bp=min(med_w, 128),
+                nuc_repeat_bp=180,
+                leaf_bp=med_w,
+                has_nucleosome_periodicity=False,
+                len_hist=np.zeros(1024, dtype=np.float64),
+            )
+            ds = ChromatinDataset(
+                X_leaf=X_csr,
+                barcodes=bc_arr,
+                chroms=uniq_chroms,
+                chrom_lengths=chrom_lengths,
+                leaf_chrom_idx=cid_arr,
+                leaf_start_bp=st_arr,
+                leaf_width_bp=wd_arr,
+                leaf_gc=gc_arr,
+                cell_nfrag=cell_nfrag,
+                cell_collisions=np.zeros(n_cells, dtype=np.int64),
+                cell_gc_moments=None,
+                physics=physics,
+                shard_dir=None,
+                fasta_path=None,
+                sample_labels=np.asarray(sample_labels, dtype=str) if sample_labels is not None else None,
+                count_fano_scale=float(count_fano),
+                count_disp_slope=float(count_disp_slope),
+                source_col_idx=source_col_idx,
+                source_n_cols=int(n_feat),
+            )
+            if store_dir is not None:
+                ds.to_compact_store(store_dir=store_dir, build_csc=True)
+            return ds
+
     X_csr = _coerce_to_csr(X, copy=True)
     if X_csr.dtype.kind not in "buif":
         raise ValueError(

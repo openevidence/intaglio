@@ -944,3 +944,233 @@ extern "C" void intaglio_aj2_submatrix_fill(
 }
 
 }  // namespace intaglio_aj2_ns_turbo
+
+
+// ---- v0.14.8 Layer-1 1-pass CSR admission & 2-forest support certificate ----
+namespace intaglio_aj2_ns_admit {
+using namespace intaglio_aj2_detail;
+
+struct AdmitEntry { int a; float b; };
+struct AdmitMark { double sum, nz, xx, nx; };
+
+// For nonnegative integers with row and column totals <= 2^24, float32 values and
+// float64 XX / NX moments (<= 2^48 < 2^53) are mathematically exact independent of thread order.
+template<class T>
+static int admit_moments_impl(int n, int p, const L *ptr, const int *idx, const T *x, double *packed4, double *ni) {
+    if (n <= 0 || p <= 0) return 0;
+    const int max_t = aj2_omp_max_threads();
+    // Cap thread-local [nt, p, 32 B] scratch at ~256 MiB so wide matrices on many-core hosts never OOM.
+    const std::size_t row_bytes = static_cast<std::size_t>(p) * sizeof(AdmitMark);
+    const std::size_t budget = static_cast<std::size_t>(256) << 20;
+    const int nt_cap = std::max(1, std::min(max_t, row_bytes > 0 ? static_cast<int>(budget / row_bytes) : max_t));
+    std::vector<AdmitMark> sums;
+    try {
+        sums.assign(static_cast<std::size_t>(nt_cap) * static_cast<std::size_t>(p), AdmitMark{0.0, 0.0, 0.0, 0.0});
+    } catch (const std::bad_alloc &) {
+        return -1;
+    }
+    int bad = 0;
+    constexpr double cap = static_cast<double>(1u << std::numeric_limits<float>::digits);  // 2^24
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt_cap) reduction(|:bad)
+#endif
+    {
+        const int tid = aj2_omp_thread_num();
+        const int nact = aj2_omp_num_threads();
+        AdmitMark *a = sums.data() + static_cast<std::size_t>(tid) * static_cast<std::size_t>(p);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int i = 0; i < n; ++i) {
+            double d = 0.0;
+            bool valid = true;
+            int prev = -1;
+            const L k0 = ptr[i], k1 = ptr[i + 1];
+            for (L k = k0; k < k1; ++k) {
+                const double v = static_cast<double>(x[k]);
+                const int j = idx[k];
+                valid &= (j > prev && j < p && v > 0.0 && v <= cap && v == std::floor(v));
+                prev = j;
+                d += v;
+            }
+            if (!valid || d > cap) {
+                bad |= 1;
+                continue;
+            }
+            ni[i] = d;
+            for (L k = k0; k < k1; ++k) {
+                const double v = static_cast<double>(x[k]);
+                AdmitMark &b = a[idx[k]];
+                b.sum += v;
+                b.nz += 1.0;
+                b.xx += v * v;
+                b.nx += v * d;
+            }
+        }
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int j = 0; j < p; ++j) {
+            AdmitMark acc{0.0, 0.0, 0.0, 0.0};
+            for (int r = 0; r < nact; ++r) {
+                const AdmitMark b = sums[static_cast<std::size_t>(r) * static_cast<std::size_t>(p) + static_cast<std::size_t>(j)];
+                acc.sum += b.sum;
+                acc.nz += b.nz;
+                acc.xx += b.xx;
+                acc.nx += b.nx;
+            }
+            if (acc.sum > cap) bad |= 1;
+            double *dst = packed4 + static_cast<std::size_t>(j) * 4;
+            dst[0] = acc.sum;
+            dst[1] = acc.nz;
+            dst[2] = acc.xx;
+            dst[3] = acc.nx;
+        }
+    }
+    return bad;
+}
+
+template<class T>
+static int admit_assign_impl(
+    int n, int p_out, const L *ptr, const int *idx, const T *x,
+    const int *col_map, const L *out_ptr, int *oi, float *ov, double *ni_kept
+) {
+    if (n <= 0) return 0;
+    if (p_out <= 0) {
+        if (ni_kept != nullptr) std::fill(ni_kept, ni_kept + n, 0.0);
+        return 0;
+    }
+    int bad = 0;
+#ifdef _OPENMP
+    #pragma omp parallel reduction(|:bad)
+#endif
+    {
+        std::vector<AdmitEntry> a, b;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int i = 0; i < n; ++i) {
+            if (bad) continue;
+            try {
+                L k = out_ptr[i];
+                const L len = out_ptr[i + 1] - k;
+                int prev = -1;
+                bool sorted = true;
+                double row_sum = 0.0;
+                a.clear();
+                a.reserve(static_cast<std::size_t>(len));
+                for (L q = ptr[i]; q < ptr[i + 1]; ++q) {
+                    const int j = col_map[idx[q]];
+                    if (j < 0) continue;
+                    const float fv = static_cast<float>(x[q]);
+                    sorted &= (j > prev);
+                    a.push_back(AdmitEntry{j, fv});
+                    prev = j;
+                    row_sum += static_cast<double>(fv);
+                }
+                if (ni_kept != nullptr) ni_kept[i] = row_sum;
+                if (!sorted && len > 1) {
+                    b.resize(static_cast<std::size_t>(len));
+                    const unsigned mask_hi = static_cast<unsigned>(p_out - 1);
+                    for (unsigned shift = 0; (mask_hi >> shift) > 0u; shift += 8u) {
+                        int count[256] = {};
+                        for (const AdmitEntry &v : a) count[(static_cast<unsigned>(v.a) >> shift) & 255u]++;
+                        int sum = 0;
+                        for (int &c : count) { int w = c; c = sum; sum += w; }
+                        for (const AdmitEntry &v : a) b[count[(static_cast<unsigned>(v.a) >> shift) & 255u]++] = v;
+                        a.swap(b);
+                        if (shift == 24u) break;
+                    }
+                }
+                for (const AdmitEntry &v : a) {
+                    oi[k] = v.a;
+                    ov[k] = v.b;
+                    ++k;
+                }
+            } catch (const std::bad_alloc &) {
+                bad |= 1;
+            }
+        }
+    }
+    return bad;
+}
+
+struct ForestDSU {
+    std::vector<int> x;
+    explicit ForestDSU(int n) : x(static_cast<std::size_t>(n), -1) {}
+    int root(int j) {
+        int a = x[j];
+        if (a < 0) return j;
+        while (x[a] >= 0) {
+            a = x[a];
+            x[j] = a;
+        }
+        return a;
+    }
+    bool admit(int &current, int child) {
+        if (x[child] == current) return false;
+        int b = root(child);
+        if (current == b) return false;
+        if (x[current] > x[b]) std::swap(current, b);
+        x[current] += x[b];
+        x[b] = current;
+        return true;
+    }
+};
+
+}  // namespace intaglio_aj2_ns_admit
+
+extern "C" int intaglio_aj2_admit_moments(
+    int is_f32, int n, int p, const int64_t *ptr, const int *idx, const void *x, double *packed4, double *ni
+) {
+    return is_f32
+        ? intaglio_aj2_ns_admit::admit_moments_impl(n, p, ptr, idx, static_cast<const float *>(x), packed4, ni)
+        : intaglio_aj2_ns_admit::admit_moments_impl(n, p, ptr, idx, static_cast<const int *>(x), packed4, ni);
+}
+
+extern "C" int intaglio_aj2_admit_assign(
+    int is_f32, int n, int p_out, const int64_t *ptr, const int *idx, const void *x,
+    const int *col_map, const int64_t *out_ptr, int *oi, float *ov, double *ni_kept
+) {
+    return is_f32
+        ? intaglio_aj2_ns_admit::admit_assign_impl(n, p_out, ptr, idx, static_cast<const float *>(x), col_map, out_ptr, oi, ov, ni_kept)
+        : intaglio_aj2_ns_admit::admit_assign_impl(n, p_out, ptr, idx, static_cast<const int *>(x), col_map, out_ptr, oi, ov, ni_kept);
+}
+
+// Two edge-disjoint spanning forests per block preserve every bridge and 2-edge-connected component
+// on a fraction of the edges (used by optional GPU backend to avoid materializing host transpose C).
+extern "C" int intaglio_aj2_forest_cert(
+    int p, int blocks, const int *starts, const int64_t *offsets,
+    const int64_t *rp, const int *ri, int *cnt, int *out
+) {
+    if (p <= 0 || blocks <= 0) return 0;
+    int bad = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:bad)
+#endif
+    for (int d = 0; d < blocks; ++d) {
+        try {
+            const int beg = starts[d], end = starts[d + 1];
+            if (beg >= end) continue;
+            intaglio_aj2_ns_admit::ForestDSU f(p + (end - beg));
+            intaglio_aj2_ns_admit::ForestDSU g(p + (end - beg));
+            int64_t k = offsets[d];
+            const int64_t k_lim = offsets[d + 1];
+            for (int row = beg; row < end; ++row) {
+                int a = p + (row - beg), b = a;
+                const int64_t q = k;
+                for (int64_t h = rp[row]; h < rp[row + 1]; ++h) {
+                    const int j = ri[h];
+                    if (f.admit(a, j) || g.admit(b, j)) {
+                        if (k < k_lim) out[k++] = j;
+                        else bad |= 2;
+                    }
+                }
+                cnt[row] = static_cast<int>(k - q);
+            }
+        } catch (const std::bad_alloc &) {
+            bad |= 1;
+        }
+    }
+    return bad;
+}

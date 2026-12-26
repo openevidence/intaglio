@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intaglio-atac"
-version = "0.14.7"
+version = "0.14.8"
 description = "INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq and Multiome chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking"
 readme = "README.md"
 license = "MIT"
@@ -45,6 +45,7 @@ ann = ["pynndescent>=0.5"]
 anndata = ["anndata>=0.10"]
 bam = ["pysam>=0.21"]
 grn = ["nomos-grn>=0.1"]
+cuda = ["cupy-cuda12x>=13.0"]
 dev = ["pytest>=8.0", "matplotlib>=3.8", "pyfaidx>=0.8", "anndata>=0.10", "pynndescent>=0.5"]
 
 [project.urls]
@@ -56,7 +57,7 @@ Issues = "https://github.com/openevidence/intaglio/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-intaglio = ["csrc/*.cpp", "csrc/*.hpp"]
+intaglio = ["csrc/*.cpp", "csrc/*.hpp", "csrc/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
