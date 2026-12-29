@@ -196,6 +196,52 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_footprint_sites_chrom.restype = None
 
+    if hasattr(lib, "intaglio_fp_edges"):
+        c_vp = ctypes.c_void_p
+        lib.intaglio_fp_edges.argtypes = [
+            c_vp, ctypes.c_int64, c_vp, c_vp, ctypes.c_int64, c_vp, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_edges.restype = ctypes.c_int64
+
+        lib.intaglio_fp_sign_weighted_order1.argtypes = [
+            c_vp, c_vp, ctypes.c_int64, c_vp, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_sign_weighted_order1.restype = None
+
+        lib.intaglio_fp_pack_fit.argtypes = [
+            c_vp, c_vp, ctypes.c_int64, c_vp, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_pack_fit.restype = None
+
+        lib.intaglio_fp_clustered.argtypes = [
+            c_vp, ctypes.c_int64, c_vp, c_vp, ctypes.c_int64,
+            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_clustered.restype = None
+
+        lib.intaglio_fp_pack_field.argtypes = [c_vp, c_vp]
+        lib.intaglio_fp_pack_field.restype = None
+
+        lib.intaglio_fp_table_predict.argtypes = [
+            c_vp, ctypes.c_int64, c_vp, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_double, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_table_predict.restype = None
+
+        lib.intaglio_fp_mate_marks.argtypes = [
+            c_vp, c_vp, ctypes.c_int64, c_vp, ctypes.c_int32, ctypes.c_int32,
+            c_vp, c_vp, ctypes.c_int64, ctypes.c_int64, c_vp, c_vp,
+        ]
+        lib.intaglio_fp_mate_marks.restype = ctypes.c_int32
+
+        lib.intaglio_fp_span_counts.argtypes = [
+            c_i32_p, ctypes.c_int64,
+            c_i32_p, c_i32_p, c_i32_p, ctypes.c_int64,
+            c_i32_p, c_i32_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_i32_p, c_i32_p, c_i32_p, c_i32_p, c_f64_p, c_f64_p,
+        ]
+        lib.intaglio_fp_span_counts.restype = None
+
     lib.intaglio_scan_pwm_one.argtypes = [
         c_i8_p, c_i32_p, ctypes.c_int64,
         c_f32_p, c_f32_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32,

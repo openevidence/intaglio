@@ -10,7 +10,8 @@ import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.special import gammaln
 
-from ._native import get_native_lib
+from ._native import get_native_lib, _single_thread_blas
+from ._fp_chemistry import combine_loco_fields, fit_chrom_chemistry
 from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
 
 
@@ -65,6 +66,7 @@ class Tn5BiasModel:
     shift_R: int                            # Auto-detected right cut shift
     _loco_cache: Dict[str, Tuple[np.ndarray, np.ndarray]]
     eb_dinuc_pseudo: float = 10.0           # Continuous EB Gamma-Poisson shrinkage for flanking dinucs
+    _footprint_fields: Optional[Dict[Optional[str], Tuple[float, np.ndarray]]] = None
 
     def get_loco_log_tables(self, holdout_chrom: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
         """Return (log_kmer_table [4^k], log_dinuc_table [20, 16]) excluding holdout_chrom."""
@@ -476,6 +478,7 @@ def fit_tn5_bias_model(
     bg_k_chr: Dict[str, np.ndarray] = {}
     obs_d_chr: Dict[str, np.ndarray] = {}
     bg_d_chr: Dict[str, np.ndarray] = {}
+    fp_chem_parts = {}
 
     for cid, cname in enumerate(dataset.chroms):
         if cname not in fa:
@@ -483,10 +486,35 @@ def fit_tn5_bias_model(
         frags_mm = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
         if frags_mm.shape[0] == 0:
             continue
-        frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = read_chrom_sequence(fa, cname, clen)
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
+        if hasattr(lib, "intaglio_fp_edges"):
+            # Collect all unique shifted fragment endpoints on this chromosome for the 21-bp field
+            if int(frags_mm.shape[0]) <= 4_000_000:
+                from .footprinting import _dedup_frags_96bit
+                u_buf = _dedup_frags_96bit(np.array(frags_mm, dtype=np.int32, order="C", copy=True), lib)
+                tL_all = np.ascontiguousarray(u_buf[:, 0] + int(shift_L), dtype=np.int32)
+                tR_all = np.ascontiguousarray(u_buf[:, 1] + int(shift_R), dtype=np.int32)
+                step_k = max(1, int(u_buf.shape[0]) // max_frags_per_chrom)
+                frags = np.ascontiguousarray(u_buf[::step_k], dtype=np.int32).copy()
+                del u_buf
+            else:
+                l_chunks, r_chunks = [], []
+                for u_ch in _iter_dedup_shard_chunks(frags_mm, lib):
+                    l_chunks.append(np.ascontiguousarray(u_ch[:, 0] + int(shift_L), dtype=np.int32))
+                    r_chunks.append(np.ascontiguousarray(u_ch[:, 1] + int(shift_R), dtype=np.int32))
+                tL_all = np.concatenate(l_chunks) if l_chunks else np.zeros(0, dtype=np.int32)
+                tR_all = np.concatenate(r_chunks) if r_chunks else np.zeros(0, dtype=np.int32)
+                del l_chunks, r_chunks
+                frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
+            with _single_thread_blas():
+                part_c = fit_chrom_chemistry(lib, seq_arr, tL_all, tR_all)
+            if part_c is not None:
+                fp_chem_parts[cname] = part_c
+            del tL_all, tR_all
+        else:
+            frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
 
         ok = np.zeros(n_kmax, dtype=np.float64)
         bk = np.zeros(n_kmax, dtype=np.float64)
@@ -626,6 +654,7 @@ def fit_tn5_bias_model(
         shift_R=shift_R,
         _loco_cache={},
         eb_dinuc_pseudo=alpha_d_eb,
+        _footprint_fields=combine_loco_fields(fp_chem_parts) if fp_chem_parts else None,
     )
 
 

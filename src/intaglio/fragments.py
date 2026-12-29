@@ -1361,7 +1361,15 @@ def from_anndata(
     min_leaf_count: int = 2,
     store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
-    """Import a SnapATAC2 / Muon / Scanpy AnnData (or .h5ad path) directly into a ChromatinDataset."""
+    """Import a SnapATAC2 / Muon / Scanpy AnnData, `.h5ad` path, or `.pbx` path/URL into a ChromatinDataset."""
+    from ._pbx import is_pbx_source
+    if is_pbx_source(adata_or_path):
+        return from_pbx(
+            adata_or_path,
+            batch_key=batch_key,
+            min_leaf_count=min_leaf_count,
+            store_dir=store_dir,
+        )
     if isinstance(adata_or_path, (str, Path)):
         import anndata as ad
         adata = ad.read_h5ad(str(adata_or_path))
@@ -1399,6 +1407,113 @@ def from_anndata(
         min_leaf_count=min_leaf_count,
         store_dir=store_dir,
     )
+
+
+
+def from_pbx(
+    source,
+    batch_key: Optional[str] = None,
+    min_leaf_count: int = 2,
+    store_dir: Optional[str | Path] = None,
+    load_counts: bool = True,
+) -> ChromatinDataset:
+    """Import a Panbiota PBX v1 (`.pbx`) local file, HTTP(S) Range URL, or PbxReader.
+
+    Parses genomic interval feature names (`chr1:1000-1256` or `chr1-1000-1256`)
+    automatically when present; otherwise assigns deterministic non-overlapping
+    intervals for gene-symbol matrices (such as flag-8 ATAC gene-activity or RNA
+    `.pbx` files). Attaches `pbx_meta`, `pbx_flags`, `pbx_latent`, `pbx_obs`,
+    and `gene_names` transparently to the returned `ChromatinDataset`.
+    """
+    from ._pbx import PbxReader
+
+    owned = not isinstance(source, PbxReader)
+    reader = PbxReader(source) if owned else source
+    try:
+        payload = reader.to_dict(load_counts=load_counts)
+        flags = int(reader.flags)
+    finally:
+        if owned:
+            reader.close()
+
+    X = payload["X"]
+    if X is None:
+        X = sp.csr_matrix(payload["shape"], dtype=np.float32)
+    barcodes = list(payload["barcodes"])
+    feat_names = list(payload["var"].get("gene_name", []))
+    if len(feat_names) != X.shape[1]:
+        feat_names = [f"feature_{i}" for i in range(X.shape[1])]
+
+    # Parse genomic interval coordinates when all feature names are interval-formatted
+    parsed_chroms: List[str] = []
+    parsed_starts: List[int] = []
+    parsed_ends: List[int] = []
+    all_intervals = len(feat_names) > 0
+    for fn in feat_names:
+        m = _REGION_RE.match(fn) or _DASH_REGION_RE.match(fn)
+        if not m:
+            all_intervals = False
+            break
+        parsed_chroms.append(m.group(1))
+        parsed_starts.append(int(m.group(2)))
+        parsed_ends.append(int(m.group(3)))
+
+    if all_intervals:
+        chroms = parsed_chroms
+        starts = np.asarray(parsed_starts, dtype=np.int64)
+        widths = np.maximum(np.asarray(parsed_ends, dtype=np.int64) - starts, 1).astype(np.int32)
+    else:
+        chroms = ["chr_pbx"] * X.shape[1]
+        starts = np.arange(X.shape[1], dtype=np.int64) * 500
+        widths = np.full(X.shape[1], 500, dtype=np.int32)
+
+    obs = payload["obs"]
+    samps = None
+    if batch_key is not None and batch_key in obs:
+        samps = np.asarray(obs[batch_key], dtype=str)
+    elif "batch" in obs:
+        samps = np.asarray(obs["batch"], dtype=str)
+    elif "donor" in obs:
+        samps = np.asarray(obs["donor"], dtype=str)
+
+    X_raw = X
+    X_mat = X
+    if X_mat.nnz > 0 and (
+        bool(np.any(~np.isfinite(X_mat.data)))
+        or bool(np.any(X_mat.data < 0.0))
+        or bool(np.any(np.abs(X_mat.data - np.rint(X_mat.data)) > 1e-4))
+    ):
+        # PBX v1 EM molecule counts, flag-8 modeled gene-activity scores, and centered/NaN proteomics
+        # matrices: sanitize non-finite/negative entries and round to non-negative integer counts on a
+        # working copy for discrete chromatin modeling while retaining the exact 0-ULP matrix on `pbx_raw_X`.
+        X_mat = X_mat.copy()
+        d_clean = np.where(np.isfinite(X_mat.data), X_mat.data, 0.0)
+        X_mat.data = np.rint(np.maximum(d_clean, 0.0)).astype(np.float32)
+        X_mat.eliminate_zeros()
+
+    ds = from_tile_matrix(
+        X=X_mat,
+        chroms_per_feature=chroms,
+        starts_per_feature=starts,
+        widths_per_feature=widths,
+        barcodes=barcodes,
+        sample_labels=samps,
+        min_leaf_count=min_leaf_count,
+        store_dir=store_dir,
+    )
+    ds.pbx_raw_X = X_raw
+    ds.pbx_raw_gene_names = list(feat_names)
+    ds.pbx_meta = dict(payload["uns"].get("pbx", {}))
+    ds.pbx_flags = flags
+    ds.pbx_latent = payload["obsm"].get("X_latent")
+    ds.pbx_obs = dict(obs)
+    ds.pbx_obsm = dict(payload["obsm"])
+    col_idx = getattr(ds, "source_col_idx", None)
+    if col_idx is not None:
+        ds.gene_names = [feat_names[int(i)] for i in col_idx]
+    else:
+        ds.gene_names = list(feat_names[: ds.X_leaf.shape[1]])
+    return ds
 
 
 def read_chrom_sequence(fa, chrom: str, length: int) -> bytes:

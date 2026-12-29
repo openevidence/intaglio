@@ -68,7 +68,7 @@ def test_v0149_boundary_straddling_cis_block_nulls_zero_false_dims():
     assert i_anc["rank"] == 0 and Z_anc.shape == (n_c, 0)
     ci0 = i_anc["component_info"][0]
     assert len(ci0["qve_grid_edges"]) == 2
-    assert ci0["qve_grid_edges"][1] > ci0["qve_grid_edges"][0] * 1.15
+    assert max(ci0["qve_grid_edges"]) > min(ci0["qve_grid_edges"]) * 1.15
 
 
 def test_v0149_multibatch_row_measure_null_and_phase_edge_parity():

@@ -1472,33 +1472,38 @@ def _deterministic_block_qve_edge(
     t0 = time.perf_counter()
     base = prior.base
     _, f = base.Y.shape
-    order = _coord_order(cov).astype(np.int32)
-    p_sites = int(order.max()) + 1
+    # Strand-symmetric interval-midpoint ordering & contig-midpoint origin:
+    # sorting by exact midpoint (2*start + width) and integrating z_pos symmetrically around each
+    # chromosome midpoint makes both phase grids strictly invariant under coordinate reflection (L - start - width).
     chrom_codes = np.unique(np.asarray(cov["chrom"]), return_inverse=True)[1].astype(np.int32)
-    chrom = np.empty(p_sites, dtype=np.int32)
-    chrom[order] = chrom_codes
     st_f = np.asarray(cov["start"], dtype=np.int64)
     wi_f = np.asarray(cov["width"], dtype=np.int64)
     H_bp = int(horizon_bp) if horizon_bp is not None else max(32768, int(32 * np.median(wi_f)))
-    site_pos = np.empty(p_sites, dtype=np.int64)
-    site_pos[order] = st_f
+    mid_f = st_f + wi_f // 2
+    bit_f = wi_f % 2
+    ix_s = np.lexsort((bit_f, mid_f, chrom_codes))
+    c_s, m_s, b_s = chrom_codes[ix_s], mid_f[ix_s], bit_f[ix_s]
+    new_s = np.r_[True, (m_s[1:] != m_s[:-1]) | (c_s[1:] != c_s[:-1]) | (b_s[1:] != b_s[:-1])]
+    order = np.empty(f, dtype=np.int32)
+    order[ix_s] = np.cumsum(new_s, dtype=np.int32) - 1
+    chrom = c_s[new_s]
+    site_mid = m_s[new_s]
+    site_bit = b_s[new_s]
+    p_sites = int(chrom.size)
     parts = np.r_[0, np.flatnonzero(np.diff(chrom)) + 1, p_sites].astype(np.int32)
 
-    # Pure Bayes-odds genomic coordinate z_pos (prevents dense contiguous biological markers from
-    # collapsing into one giant window while grouping sparse locally correlated cis bins cleanly).
+    # Pure Bayes-odds genomic coordinate z_pos centered at each chromosome midpoint.
     q_proj = np.sum(base.QY * base.QY, axis=1)
     c_val = np.divide(q_proj, base.mass, out=np.zeros(f, dtype=np.float64), where=base.mass > 0.0)
     q_w = np.divide(c_val, c_val + 1.0, out=np.zeros_like(c_val), where=c_val > 0.0)
     prob = np.bincount(order, weights=q_w)
-    z_pos = np.empty(p_sites, dtype=np.float64)
+    z_pos = np.zeros(p_sites, dtype=np.float64)
     for i0, j0 in zip(parts, parts[1:]):
-        ps = site_pos[i0:j0]
-        pr = prob[i0:j0]
-        z_pos[i0] = 0.5 * pr[0]
-        if len(ps) > 1:
-            d_bp = np.maximum(ps[1:] - ps[:-1], 0).astype(np.float64) / float(H_bp)
-            d_pr = 0.5 * (pr[:-1] + pr[1:])
-            z_pos[i0 + 1 : j0] = z_pos[i0] + np.cumsum(np.maximum(d_pr, d_bp))
+        if j0 - i0 > 1:
+            d_bp = (np.diff(site_mid[i0:j0]).astype(np.float64) + 0.5 * np.diff(site_bit[i0:j0])) / float(H_bp)
+            d_pr = 0.5 * (prob[i0 : j0 - 1] + prob[i0 + 1 : j0])
+            step = np.maximum(d_pr, d_bp)
+            z_pos[i0:j0] = 0.5 * (np.r_[0.0, np.cumsum(step)] - np.r_[np.cumsum(step[::-1])[::-1], 0.0])
 
     H_c = np.ascontiguousarray(base.H, dtype=np.float64)
     K_c = np.ascontiguousarray(_mm_f64(lib, base.C, base.J), dtype=np.float64)
@@ -1519,7 +1524,7 @@ def _deterministic_block_qve_edge(
     best_tw = 0.0
     grid_edges: List[float] = []
     for phase in (0.0, 0.5):
-        m_blk = np.floor(z_pos + phase).astype(np.int64)
+        m_blk = (np.sign(z_pos) * np.ceil(np.abs(z_pos) - phase)).astype(np.int64)
         ch_chg = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
         h_blk = np.cumsum(np.r_[False, ch_chg], dtype=np.int32)[order]
         ord_b = np.argsort(h_blk, kind="stable").astype(np.int32)

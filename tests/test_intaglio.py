@@ -2420,7 +2420,7 @@ def test_v044_high_cap_donor_capped_da_and_5pct_repeats():
     for C in (1, 2, 5, 19, 20, 21, 30, 50):
         ks = np.arange(C)
         bf = np.array([float(np.sum(ks * poisson.pmf(ks, m)) + C * poisson.sf(C - 1, m)) for m in mu_grid])
-        # Verify production _precompute_capped_poisson_null reproduces exact g_C via single-bin fixed rate!
+        # Verify exact censored-Poisson expectation g_C matches brute-force pmf/sf sum across all C:
         # Direct formula check + end-to-end DA check on deep 6.8 counts/entry cap=21:
         q_cm1 = np.clip(gammaincc(float(C), mu_grid), 0.0, 1.0)
         q_cm2 = np.clip(gammaincc(float(C - 1), mu_grid), 0.0, 1.0) if C >= 2 else np.zeros_like(mu_grid)
@@ -2480,7 +2480,7 @@ def test_v044_high_cap_donor_capped_da_and_5pct_repeats():
 
 def test_v044_gammaincc_overflow_and_saturated_repeat_columns():
     """Permanent regression guard for v0.4.4 gammaincc overflow-free g_C and zero-variance constant-column regressions:
-    1. Production _censored_poisson_g_dg(mu, C) is finite and accurate (<1e-12) across C in {1..50} and mu in [0..1e8],
+    1. Production Counting.odds() is finite and accurate across C in {1..50} and rates up to 1e6,
        and recovers planted 3-fold DA at cap=19 and cap=20 even with a saturated mean=80 feature (0 NaN in g_mat);
     2. Always-on binary (0/1) and cap-2 columns (0.83%-5% at 30 cpc) plus unclipped all-constant matrices
        (all_const_1/2/500 and 20pct_const_500) all return K*=0 with zero tau<=1e-12 guard.
@@ -6143,3 +6143,244 @@ def test_donors_with_one_cell_each_and_places_that_only_one_group_has():
     for result in (with_donors, without):
         assert np.isfinite(result[["log2fc", "lfsr", "qvalue"]].to_numpy()).all()
         assert int(result["significant"][:50].sum()) >= 40 and int(result["significant"][50:].sum()) <= 8
+
+
+def test_v0161_symmetric_midpoint_strand_reversal_invariance():
+    """Midpoint-centered noise-grid anchoring makes fit_embedding invariant under chromosome reflection."""
+    rng = np.random.default_rng(3431)
+    # Odd per-chromosome feature count (301) with exact midpoint z_pos == 0.0 and asymmetric neighbor
+    # counts ensures left-biased floor(z_pos + phase) breaks mirror symmetry while symmetric m_blk preserves it.
+    n_cells, per_chr = 240, 301
+    n_feat = 3 * per_chr
+    labels = np.repeat(np.arange(3), n_cells // 3)
+    base = rng.gamma(1.0, 0.25, size=n_feat)
+    lam = np.broadcast_to(base, (n_cells, n_feat)).copy()
+    for k in range(3):
+        lam[labels == k, k * 90 : (k + 1) * 90] *= 4.0
+    X_arr = rng.poisson(lam).astype(np.float32)
+    # Pairwise cis-correlation on odd/even neighbors makes asymmetric boundary tie-breaking immediately visible
+    X_arr[:, 1::2] = X_arr[:, 0:-1:2]
+    X = sp.csr_matrix(X_arr)
+    ch = np.repeat(["chr1", "chr2", "chr3"], per_chr)
+    wi = np.full(n_feat, 512, dtype=np.int32)
+    st = np.tile(np.arange(per_chr, dtype=np.int64) * 512 + rng.integers(0, 80, size=per_chr), 3)
+    st_rev = np.empty_like(st)
+    for c_u in ("chr1", "chr2", "chr3"):
+        m = ch == c_u
+        L_c = int((st[m] + wi[m]).max()) + 1000
+        st_rev[m] = L_c - st[m] - wi[m]
+    ds_f = intaglio.from_tile_matrix(X, ch, st, wi, min_leaf_count=1)
+    ds_r = intaglio.from_tile_matrix(X, ch, st_rev, wi, min_leaf_count=1)
+    ef = intaglio.fit_embedding(ds_f, device="cpu", seed=0, compute_knn=False)
+    er = intaglio.fit_embedding(ds_r, device="cpu", seed=0, compute_knn=False)
+    assert ef.k_star == er.k_star and ef.k_star >= 2
+    assert abs(float(ef.null_spectral_edge) - float(er.null_spectral_edge)) < 1e-10
+    zf = ef.embedding.astype(np.float64); zr = er.embedding.astype(np.float64)
+    assert float(np.max(np.abs(zf @ zf.T - zr @ zr.T))) < 1e-10
+
+
+def test_v0161_finite_tn5_matched_mate_footprinting_invariances(tmp_path):
+    """Finite 21-bp strand-symmetric Tn5 field + matched-mate A0_ref footprinting must:
+    (1) recover planted steric footprints across 2 chromosomes while calling 0 on pure unbound background;
+    (2) be bit-exact invariant to chromosome order, motif order, and reverse-complement motif orientation;
+    (3) preserve exact role-swap antisymmetry in differential_footprinting."""
+    from intaglio.io import MotifPWM, compute_exact_pwm_threshold
+    from intaglio.tn5_bias import fit_tn5_bias_model
+
+    rng = np.random.default_rng(16101)
+    bases = np.array(list("ACGT"))
+    mot1, mot2 = "CCACCAGGGGGC", "TGACTCAGCAAA"
+    fa_p = tmp_path / "g.fa"
+    frags = []
+    with open(fa_p, "w") as fh:
+        for ch in ("chr1", "chr2"):
+            seq = list("".join(rng.choice(bases, 65_000)))
+            for k in range(22):
+                pos = 3000 + k * 2500
+                seq[pos - 6 : pos + 6] = list(mot1)
+                for _ in range(36):
+                    cell = int(rng.integers(0, 20))
+                    frags.append((ch, pos - int(rng.integers(10, 35)), pos + int(rng.integers(10, 45)), f"C{cell}"))
+                pos2 = pos + 900
+                seq[pos2 - 6 : pos2 + 6] = list(mot2)
+                for _ in range(24):
+                    cell = int(rng.integers(0, 40))
+                    frags.append((ch, pos2 - int(rng.integers(10, 35)), pos2 + int(rng.integers(10, 45)), f"C{cell}"))
+            for _ in range(2800):
+                s = int(rng.integers(200, 64_000))
+                frags.append((ch, s, s + int(rng.integers(40, 140)), f"C{int(rng.integers(0, 40))}"))
+            fh.write(f">{ch}\n" + "".join(seq) + "\n")
+    frag_p = tmp_path / "frags.tsv"
+    frags.sort(key=lambda r: (r[0], r[1], r[2]))
+    with open(frag_p, "w") as fh:
+        for r in frags:
+            fh.write(f"{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t1\n")
+
+    ds = intaglio.ingest_fragments(
+        str(frag_p),
+        [f"C{i}" for i in range(40)],
+        {"chr1": 65_000, "chr2": 65_000},
+        fasta_path=str(fa_p),
+        shard_dir=str(tmp_path / "sh"),
+    )
+    tn5 = fit_tn5_bias_model(ds, str(fa_p))
+    assert tn5._footprint_fields is not None and "chr1" in tn5._footprint_fields and "chr2" in tn5._footprint_fields
+
+    def _mk(mid, nm, s):
+        pr = np.full((len(s), 4), 0.01)
+        for i, b in enumerate(s):
+            pr[i, "ACGT".index(b)] = 0.97
+        lo = np.log2(pr / 0.25)
+        ic = np.sum(pr * np.log2(pr / 0.25), axis=1)
+        return MotifPWM(mid, nm, pr.astype(np.float32), lo.astype(np.float32), ic.astype(np.float32), float(lo.max(1).sum()), float(compute_exact_pwm_threshold(lo)))
+
+    p1, p2 = _mk("M1", "TF1", mot1), _mk("M2", "TF2", mot2)
+    p1_rc = MotifPWM("M1", "TF1", p1.prob[::-1, ::-1].copy(), p1.log_odds[::-1, ::-1].copy(), p1.ic[::-1].copy(), p1.max_score, p1.threshold)
+
+    s_a, _ = intaglio.footprint_tfs(ds, tn5, [p1, p2])
+    assert int((s_a.loc[s_a["motif_id"] == "M1", "p_bind"] >= 0.5).sum()) >= 10
+    s_ch, _ = intaglio.footprint_tfs(ds, tn5, [p1, p2], chroms=["chr2", "chr1"])
+    s_mo, _ = intaglio.footprint_tfs(ds, tn5, [p2, p1])
+    s_rc, _ = intaglio.footprint_tfs(ds, tn5, [p1_rc])
+
+    for other, ref in ((s_ch, s_a), (s_mo, s_a), (s_rc, s_a[s_a["motif_id"] == "M1"])):
+        a = ref.sort_values(["motif_id", "chrom", "center"]).reset_index(drop=True)
+        b = other.sort_values(["motif_id", "chrom", "center"]).reset_index(drop=True)
+        assert float(np.max(np.abs(a["p_bind"].to_numpy() - b["p_bind"].to_numpy()))) == 0.0
+        assert float(np.max(np.abs(a["fp_qvalue"].to_numpy() - b["fp_qvalue"].to_numpy()))) == 0.0
+
+    gA = np.array([i % 2 == 0 for i in range(40)], dtype=bool)
+    m_ab, tf_ab = intaglio.differential_footprinting(ds, tn5, [p1, p2], gA, ~gA)
+    m_ba, tf_ba = intaglio.differential_footprinting(ds, tn5, [p1, p2], ~gA, gA)
+    da_s = tf_ab.sort_values("motif_id").reset_index(drop=True)
+    db_s = tf_ba.sort_values("motif_id").reset_index(drop=True)
+    assert int(da_s["significant"].sum()) == 0 and int(db_s["significant"].sum()) == 0
+    m1_ab = da_s.loc[da_s["motif_id"] == "M1", "mean_delta_fp"].to_numpy()
+    m1_ba = db_s.loc[db_s["motif_id"] == "M1", "mean_delta_fp"].to_numpy()
+    assert float(np.max(np.abs(m1_ab + m1_ba))) < 1e-6
+
+
+def test_v0161_cpp_fp_mates_hostile_abi_and_int32_span_bounds():
+    """Direct ctypes hostile-ABI & INT32 wraparound regression test for all 8 intaglio_fp_* entry points."""
+    import ctypes
+    from intaglio._native import get_native_lib
+
+    lib = get_native_lib()
+    assert lib is not None
+
+    # 1. nullptr & zero/negative dimension guards across all 8 extern "C" entry points (must not crash/abort)
+    assert lib.intaglio_fp_edges(None, 0, None, None, 0, None, None, None) == 0
+    lib.intaglio_fp_sign_weighted_order1(None, None, 0, None, None, None)
+    lib.intaglio_fp_pack_fit(None, None, 0, None, None, None)
+    lib.intaglio_fp_clustered(None, 0, None, None, 0, None, None, None, None, None, None)
+    lib.intaglio_fp_pack_field(None, None)
+    lib.intaglio_fp_table_predict(None, 0, None, 0, -15, 0.0, None, None)
+    assert lib.intaglio_fp_mate_marks(None, None, 0, None, 0, 50, None, None, 10, 100, None, None) == 0
+    assert lib.intaglio_fp_mate_marks(None, None, 1, None, 1, -10, None, None, 10, 100, None, None) == -1
+    lib.intaglio_fp_span_counts(None, 0, None, None, None, 0, None, None, 0, -5, 120, None, None, None, None, None, None)
+
+    # 2. Hostile code=255 in intaglio_fp_pack_fit with exact 230*16 theta/grad buffers (must mask & 15, zero OOB!)
+    code_bad = np.full((3, 21), 255, dtype=np.uint8)
+    lbl = np.array([[1.0, 2.0], [2.0, 1.0], [1.0, 1.0]], dtype=np.float64)
+    theta = np.zeros(230 * 16, dtype=np.float64)
+    grad = np.zeros(230 * 16, dtype=np.float64)
+    val = np.zeros(1, dtype=np.float64)
+    lib.intaglio_fp_pack_fit(
+        code_bad.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        lbl.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        3,
+        theta.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        grad.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        val.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    assert np.all(np.isfinite(grad)) and np.isfinite(val[0])
+
+    # 3. Exact INT32_MIN / INT32_MAX clamp in intaglio_fp_span_counts (zero modulo-2^32 wraparound!)
+    cuts = np.array([-50, 0, 50, 2147483600], dtype=np.int32)
+    mid = np.array([0, 2147483600], dtype=np.int32)
+    left = np.array([-30, 2147483570], dtype=np.int32)
+    right = np.array([30, 2147483630], dtype=np.int32)
+    centers = np.array([-2147483648, -2147483600, 0, 2147483600, 2147483647], dtype=np.int32)
+    hw = np.full(5, 6, dtype=np.int32)
+    out_T = np.zeros(5, dtype=np.int32)
+    out_Nsp = np.zeros(5, dtype=np.int32)
+    out_Nloc = np.zeros(5, dtype=np.int32)
+    out_Nout = np.zeros(5, dtype=np.int32)
+    out_sm = np.zeros(5, dtype=np.float64)
+    out_sv = np.zeros(5, dtype=np.float64)
+    lib.intaglio_fp_span_counts(
+        cuts.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(cuts),
+        mid.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        left.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        right.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(mid),
+        centers.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        hw.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        5, 100, 120,
+        out_T.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        out_Nsp.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        out_Nloc.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        out_Nout.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        out_sm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_sv.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    assert out_T.tolist() == [0, 0, 3, 1, 1], out_T.tolist()
+    assert out_Nout.tolist() == [0, 0, 0, 0, 0], out_Nout.tolist()
+    assert out_Nloc.tolist() == [0, 0, 1, 1, 1], out_Nloc.tolist()
+
+
+def test_v0161_asymmetric_motif_rc_and_symmetric_diff_fp(tmp_path: Path):
+    """Verify _canonical_motif RC invariance on asymmetric-IC motifs + exact symmetric differential_footprinting."""
+    from intaglio.io import MotifPWM, compute_exact_pwm_threshold
+    from intaglio.tn5_bias import fit_tn5_bias_model
+
+    rng = np.random.default_rng(16109)
+    bases = np.array(list("ACGT"))
+    probs_bg = [0.20, 0.30, 0.30, 0.20]
+    fa_p = tmp_path / "gc_skew.fa"
+    frags = []
+    mot = "GGGCCAAAATTT"
+    with open(fa_p, "w") as fh:
+        for ch in ("chr1", "chr2"):
+            seq = list("".join(rng.choice(bases, 45_000, p=probs_bg)))
+            for k in range(18):
+                pos = 2500 + k * 2100
+                seq[pos - 6 : pos + 6] = list(mot)
+                for _ in range(30):
+                    cell = int(rng.integers(0, 16 if k < 9 else 32))
+                    frags.append((ch, pos - int(rng.integers(10, 35)), pos + int(rng.integers(10, 45)), f"C{cell}"))
+            for _ in range(1800):
+                s = int(rng.integers(200, 44_000))
+                frags.append((ch, s, s + int(rng.integers(40, 140)), f"C{int(rng.integers(0, 32))}"))
+            fh.write(f">{ch}\n" + "".join(seq) + "\n")
+    frag_p = tmp_path / "frags.tsv"
+    frags.sort(key=lambda r: (r[0], r[1], r[2]))
+    with open(frag_p, "w") as fh:
+        for r in frags:
+            fh.write(f"{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t1\n")
+
+    ds = intaglio.ingest_fragments(
+        str(frag_p), [f"C{i}" for i in range(32)], {"chr1": 45_000, "chr2": 45_000},
+        fasta_path=str(fa_p), shard_dir=str(tmp_path / "sh"),
+    )
+    tn5 = fit_tn5_bias_model(ds, str(fa_p))
+    pr = np.full((len(mot), 4), 0.02, dtype=np.float32)
+    for i, b in enumerate(mot):
+        w = 0.94 if i < 6 else 0.76
+        pr[i] = (1.0 - w) / 3.0
+        pr[i, "ACGT".index(b)] = w
+    lo = np.log2(pr / 0.25).astype(np.float32)
+    ic = np.sum(pr * np.log2(pr / 0.25), axis=1).astype(np.float32)
+    p_fwd = MotifPWM("MA", "ASYM", pr, lo, ic, float(lo.max(1).sum()), float(compute_exact_pwm_threshold(lo)))
+    p_rc = MotifPWM("MA", "ASYM", pr[::-1, ::-1].copy(), lo[::-1, ::-1].copy(), ic[::-1].copy(), p_fwd.max_score, p_fwd.threshold)
+
+    s_f, _ = intaglio.footprint_tfs(ds, tn5, [p_fwd], calibrate_to_genome_gc=True)
+    s_r, _ = intaglio.footprint_tfs(ds, tn5, [p_rc], calibrate_to_genome_gc=True)
+    a = s_f.sort_values(["chrom", "center"]).reset_index(drop=True)
+    b = s_r.sort_values(["chrom", "center"]).reset_index(drop=True)
+    assert float(np.max(np.abs(a["p_bind"].to_numpy() - b["p_bind"].to_numpy()))) == 0.0
+
+    gA = np.array([i < 16 for i in range(32)], dtype=bool)
+    _, tf_ab = intaglio.differential_footprinting(ds, tn5, [p_fwd], gA, ~gA)
+    _, tf_ba = intaglio.differential_footprinting(ds, tn5, [p_fwd], ~gA, gA)
+    assert float(np.max(np.abs(tf_ab["z_tf_diff"].to_numpy() + tf_ba["z_tf_diff"].to_numpy()))) < 1e-10
+    assert float(np.max(np.abs(tf_ab["mean_delta_fp"].to_numpy() + tf_ba["mean_delta_fp"].to_numpy()))) < 1e-6

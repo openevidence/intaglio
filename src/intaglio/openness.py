@@ -201,7 +201,7 @@ def _sum_kmers(sequence: np.ndarray, value: np.ndarray) -> Tuple[np.ndarray, np.
         lib.intaglio_sum_kmers(*pointers(sequence, value, total, known), size, K, BIN_BP)
         return total, known
     kmer, bin_ = _kmers(sequence), np.arange(size) // BIN_BP
-    return np.bincount(bin_, np.append(value, 0)[kmer], bins).astype(np.int64), np.bincount(bin_, kmer < 4 ** K, bins).astype(np.int64)
+    return np.bincount(bin_, np.concatenate((value, np.zeros(1, dtype=value.dtype)))[kmer], bins).astype(np.int64), np.bincount(bin_, kmer < 4 ** K, bins).astype(np.int64)
 
 
 def in_parallel(work: Callable[[int], object], n: int) -> list:
@@ -317,7 +317,7 @@ class Survey:
     def _learn_unevenness(self) -> None:
         """How evenly fragments lie: between blocks of 100 kb, and between the blocks of 10 kb within each."""
         def blocks(size: int) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-            edges = [np.append(np.arange(0, t.count.size, size), t.count.size) for t in self.tracks]
+            edges = [np.concatenate((np.arange(0, t.count.size, size), np.array([t.count.size]))) for t in self.tracks]
             return [0.5 * np.diff(t.cuts[e].astype(np.int64)) for t, e in zip(self.tracks, edges)], [np.diff(e) for e in edges]
 
         def evenness(count: List[np.ndarray], expected: List[np.ndarray]) -> float:
@@ -370,7 +370,7 @@ class Survey:
         """Places made of these bins, and what their best windows hold. The sequence has no say in their edges, only in which window is best."""
         n, mu = self.tracks[i].count[centre].astype(np.float64), self._expected(i, centre)
         first = np.flatnonzero(np.diff(centre, prepend=-2) > 1)
-        last = np.append(first[1:], centre.size)[:first.size] - 1
+        last = np.concatenate((first[1:], np.array([centre.size], dtype=first.dtype)))[:first.size] - 1
         run = np.repeat(np.arange(first.size), last - first + 1)
         best = np.lexsort((centre, -_strength(n, mu), run))[first]
         return pd.DataFrame({"track": i, "first": centre[first], "end": centre[last] + 1, "best": centre[best], "count": n[best], "expected": mu[best]})

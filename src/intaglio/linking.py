@@ -539,6 +539,22 @@ def link_enhancers_to_genes(
     Fisher-excess PAVA prior odds, and local per-segment scan-guarded Grenander monotone local FDR + Bayes posterior.
     """
     del n_trans_per_gene, seed  # Deterministic all-trans + distal calibration requires zero random sampling
+    from ._pbx import PbxReader, is_pbx_source
+    if is_pbx_source(dataset):
+        from .fragments import from_pbx
+        dataset = from_pbx(dataset)
+    if is_pbx_source(rna_counts):
+        _owned_r = not isinstance(rna_counts, PbxReader)
+        _rdr = PbxReader(rna_counts) if _owned_r else rna_counts
+        try:
+            rna_counts = _rdr.read_counts_csr()
+            if rna_gene_names is None:
+                rna_gene_names = _rdr.gene_names()
+            if rna_barcodes is None:
+                rna_barcodes = _rdr.barcodes()
+        finally:
+            if _owned_r:
+                _rdr.close()
     X_in = dataset.X_leaf
     is_store = isinstance(X_in, CompactChromatinStore)
     n_cells, n_leaves = X_in.shape

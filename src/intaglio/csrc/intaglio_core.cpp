@@ -3618,3 +3618,5 @@ int32_t intaglio_bh_and_grenander_f32(
 
 #include "intaglio_aj2.hpp"
 #include "intaglio_aligner_api.hpp"
+
+#include "intaglio_fp_mates.hpp"

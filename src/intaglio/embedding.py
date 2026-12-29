@@ -1095,6 +1095,10 @@ def fit_embedding(
     ``use_2shift`` is retained for backward API compatibility.
     """
     from ._cuda_backend import validate_device
+    from ._pbx import is_pbx_source
+    if is_pbx_source(dataset):
+        from .fragments import from_pbx
+        dataset = from_pbx(dataset)
 
     del use_2shift  # operates directly on raw count features with zero bin-merging heuristic
     dev = validate_device(device)

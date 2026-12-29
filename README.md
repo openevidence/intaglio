@@ -1,4 +1,25 @@
-# INTAGLIO v0.16.0
+# INTAGLIO v0.16.1
+
+## What's new in v0.16.1
+
+**Finite 21-bp strand-symmetric Tn5 chemistry and conditional matched-mate TF footprinting (`footprinting.py`, `tn5_bias.py`, `_fp_chemistry.py`, `_fp_scoring.py`, `csrc/intaglio_fp_mates.hpp`), native zero-dependency `.pbx` cell-file ingestion (`from_pbx()`, `_pbx.py`), and symmetric chromosome-midpoint noise-grid anchoring (`_aj2_core.py`).**
+
+- **TF footprinting rebuild (zero new heuristic constants):** Learns a palindromic all-separation (`d = 1..20`) 21-bp conditional logistic Tn5 cleavage field per chromosome with leave-one-chromosome-out RKHS shrinkage, measures conditional matched-mate molecular protection with exact compensated-Poisson Fourier tail certificates, and allocates occupancy via chromosome-held-out sequence affinity, fourth-cumulant axial contrast, and sequence-neutral Frechet lower-bound competition.
+- **Zero-dependency Panbiota `.pbx` ingestion (`from_pbx()`, `Intaglio.from_pbx()`):** Reads local `.pbx` files and HTTP(S) Range URLs with full CRC-32 verification and pure-stdlib deflate-raw gene-shard fallback when `zstandard` is absent; accepted seamlessly by `from_pbx()`, `from_anndata()`, `fit_embedding()`, `differential_accessibility()`, and `link_enhancers_to_genes()`.
+- **Symmetric midpoint noise-grid anchoring & systems hygiene:** Centers the deterministic 2-grid QVE noise partition on each chromosome's midpoint (cutting strand-reversal drift by more than 10^7x on real human atlases to machine precision), replaces `np.append` with `np.concatenate` in `openness.py`, and adds `pysam>=0.21` to `[project.optional-dependencies].dev`.
+- **Honest runtime tradeoff:** The 21-bp finite Tn5 chemistry fit and exact matched-mate Fourier tail certificates increase single-sample bulk footprinting wall time (`GM12878` 54.4 to 226.6 s; `K562` 40.9 to 93.5 s on 16 CPU threads) while cutting peak RAM by 1.0 to 1.6 GB (`3.42 -> 2.43 GB` and `3.96 -> 2.38 GB`) and rescuing all 6 extinct `K562` TFs.
+
+| Paired ENCODE TF footprinting & full-autosome naked DNA (16 CPU threads) | v0.16.0 | v0.16.1 | Delta |
+|---|---:|---:|---:|
+| GM12878 in-peak ChIP AP (22 TFs, 2,119,065 sites) | 0.4339 | **0.4643** | **+3.04 pp** |
+| GM12878 in-peak ChIP AUROC (22 TFs) | 0.8112 | **0.8185** | **+0.73 pp** |
+| GM12878 ChIP-supported TPs / Precision (`p_bind >= 0.5`) | 12,944 / 61.36% | **17,187 / 67.73%** | **+4,243 TPs / +6.37 pp** |
+| K562 in-peak ChIP AP (23 TFs, 964,269 sites) | 0.5573 | **0.5680** | **+1.06 pp** |
+| K562 in-peak ChIP AUROC (23 TFs) | 0.7976 | **0.8066** | **+0.90 pp** |
+| K562 ChIP-supported TPs / Precision (`p_bind >= 0.5`) | 513 / 68.67% | **2,533 / 77.08%** | **+2,020 TPs (4.94x) / +8.41 pp** |
+| K562 extinct TFs (0 true calls) / Peak RSS (MB) | 6 / 3962.4 | **0 / 2384.9** | **-6 extinct / -1,577.5 MB** |
+| SRR5123141 full `chr1-22` naked DNA (879 JASPAR motifs: `p>=0.5` / `q<=0.05`) | 26 / 39 | **23 / 38** | **-3 / -1 (pre-mask 24 / 71 of 10.18M sites)** |
+
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -863,7 +884,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Differences between two groups of cells | 8 knots for the curve over GC content; log ratios up to 8; scales of differences up to 2, each twice the one before; as many groups of places for the laws of scatter as the cube root of their number; chance on the axes at least once what a random draw of the cells gives; for counts of 0 and 1, a variance of up to about 1 for the rates of like cells | Other values, as half and twice, move the number of places found by at most 3.8% in all but one of 12 comparisons. The other one has the least evidence, ten cells per donor of two similar cell types; there it moves by −78% to +102%. Five numbers are tracked openly |
 | One-sample element calling | Fragments: windows every 64 bp, two nucleosome-free lengths wide; surroundings of 10 kb, 100 kb and the genome; closed DNA from the farthest quarter of all windows; 7-mers; 8 length classes per doubling; density smoothed over blocks of 64 bp to 8 kb; edges at twice the density of the surroundings. Tile matrices: `mu + 4*sqrt(mu)` trim, `C_pois = 1000` | Five of them matter, tracked openly. Change of the mean F1 of 12 tests in points: surroundings of 5 kb −5.6, of 20 kb −0.3; least expected number at half the genome's mean −1.2, at twice −2.5; edges at 1.5 times the density +0.1, at 2.5 times −2.5, at 3 times −5.8; density not averaged over a nucleosome-free length −1.1. Words half or twice as long for counting repeats give 21 or 117 instead of 64 false places in human DNA without chromatin |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
-| Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, SBB `B(q)`, decoupled `P(open)` (`pi/sqrt(3)` normal-logistic scale, `z_open=min(z_rel, z_abs)`), 1D-DP mean-field NFR Boltzmann `P(occ)` (`occ_temp=1.0`, `kl_mult=2.0`, `jeffreys=0.5`), pure multiplicative Noisy-OR prior `alpha * P(occ)` | Strictly per-motif calibration; zero cross-motif pooling; `p_bind <= alpha` when `q >= 1/e` |
+| Footprinting centering and `p_bind` | Palindromic 21-bp conditional logistic Tn5 field (`d = 1..20`, leave-one-chromosome-out RKHS shrinkage), conditional matched-mate marks with compensated-Poisson Fourier tails and Gauss-Legendre order-statistic competition, chromosome-held-out sequence affinity and fourth-cumulant axial contrast, conserved-mass KKT allocation with sequence-neutral Frechet lower-bound competition (`kl_mult=2.0`, `jeffreys=0.5`) | Strictly per-motif calibration; zero cross-motif pooling; `p_bind <= alpha` outside open places |
 | Nucleosome periodicity | 10-bp B-DNA helical-pitch bins on `[20, 290)` bp (`M=27`; `290 bp` upper bound sensitive); exact unimodal vs tight upper-bound bimodal PAVA Quasi-BIC (`dk=max(3, p1-p0+2)`, `phi1=max(1, D1/(M-p1))`) | Retires `1.15x`, `z=5.0`, `0.05x`; `290 bp` dinucleosome ceiling tracked openly |
 | Linking null, GLR and lfdr | Deterministic all-trans + same-chr distal (>1 Mb, beat-max p_dist=0); smooth James-Stein state/within SNR weights (2,000-element trans-SNR probe); m_g-weighted pool; 1,000-bin-per-log-unit log(d) LOCO Fisher PAVA with James-Stein shrinkage; local forward contiguous super-block scan-guarded Grenander `p_link` with distance-weighted empirical-Bayes posterior | Zero random sampling, zero KDE bandwidth, 1,000-bin-per-log-unit log-distance grid, copy-number clone safe |
 | Genome-GC PWM thresholds | 0.01-bit DP ceiling; `p = 1e-4` (`footprint_tfs`); `motif_pvalue = 5e-4` (`build_leaf_motif_matrices`) | `5e-4` was chosen empirically on PBMC 10k (`1e-4`: 0.866, `2.5e-4`: 0.874, `5e-4`: 0.880) |
@@ -882,7 +903,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.5},
+  version = {0.16.1},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

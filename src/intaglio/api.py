@@ -22,6 +22,7 @@ from .fragments import (
     ChromatinDataset,
     compute_gene_activity,
     from_anndata,
+    from_pbx,
     from_bam,
     from_tile_matrix,
     ingest_fragments,
@@ -103,7 +104,7 @@ class Intaglio:
         min_leaf_count: int = 2,
         store_dir: Optional[str | Path] = None,
     ) -> ChromatinDataset:
-        """Import a SnapATAC2 / Muon / Scanpy AnnData (or .h5ad path) directly."""
+        """Import a SnapATAC2 / Muon / Scanpy AnnData, `.h5ad` path, or `.pbx` path/URL."""
         self.embedding_model = None
         self.dataset = from_anndata(
             adata_or_path=adata_or_path,
@@ -111,6 +112,25 @@ class Intaglio:
             gc_key=gc_key,
             min_leaf_count=min_leaf_count,
             store_dir=store_dir,
+        )
+        return self.dataset
+
+    def from_pbx(
+        self,
+        source,
+        batch_key: Optional[str] = None,
+        min_leaf_count: int = 2,
+        store_dir: Optional[str | Path] = None,
+        load_counts: bool = True,
+    ) -> ChromatinDataset:
+        """Import a Panbiota PBX v1 (`.pbx`) local file, HTTP(S) Range URL, or PbxReader."""
+        self.embedding_model = None
+        self.dataset = from_pbx(
+            source=source,
+            batch_key=batch_key,
+            min_leaf_count=min_leaf_count,
+            store_dir=store_dir,
+            load_counts=load_counts,
         )
         return self.dataset
 

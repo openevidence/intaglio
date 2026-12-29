@@ -1141,6 +1141,10 @@ def differential_accessibility(
     ``qvalue``: mean ``lfsr`` of this row and all surer ones, so ``qvalue <= alpha`` (``significant``) keeps the expected share
     of false calls below ``alpha``.
     """
+    from ._pbx import is_pbx_source
+    if is_pbx_source(dataset):
+        from .fragments import from_pbx
+        dataset = from_pbx(dataset)
     if unknown := set(former) - {"n_mirrors", "min_width_bp", "max_width_bp"}:
         raise TypeError(f"differential_accessibility() has no argument {sorted(unknown)[0]!r}.")
     if former:
