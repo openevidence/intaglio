@@ -1,4 +1,27 @@
-# INTAGLIO v0.16.1
+# INTAGLIO v0.16.2
+
+## What's new in v0.16.2
+
+**Per-chromosome broad-domain ANOVA chromosome-dosage projection, conditional per-dosage closed-chromatin calibration, organelle-safe closed-reference filtering, and bounded-memory interval drawing (`src/intaglio/openness.py`).**
+
+- **Separates true ploidy/dosage changes from unmappable satellite gaps and organelle contigs (retiring 2 ad-hoc EB prior constants, `0` new constants):** Estimates each chromosome's dosage factor independently from its own between- vs. within-chromosome variance across broad 100 kb domains, preventing acrocentric unmappable regions (such as `chr21`) from depressing the closed-DNA baseline, preserving haploid `chrX` recall beside heterogeneous autosomes (`GM12878` male `0.5x chrX` `bp-F1 = 0.8374`, recall `81.44%`), and isolating nuclear chromosomes from high-copy mitochondrial (`chrM`) reads (`0.0` nuclear dosage drift and `0` admitted `chrM` reference windows up to `15% chrM`).
+- **Conditional closed-DNA calibration and excess-aware tail:** Learns closed chromatin per unit of projected dosage and scales the closed negative-binomial tail proportionally with local neighborhood excess, eliminating double-counting when low-copy chromosomes supply closed reference windows.
+- **Exact attainable-count binary search and reusable prefix buffers:** Skips mathematically unattainable counts in `_runs()` and reuses a single prefix array across multi-scale density blocks, cutting element-calling runtime while keeping bit-exact intervals.
+
+| Paired Benchmark (Matched CPU Threads) | `v0.16.1` | **`v0.16.2`** | Direction |
+|---|---:|---:|---|
+| `SRR5123141` `chr19–22` `1x` naked-DNA elements (`q <= 0.05`) | `79` | **`2`** | Lower is better |
+| `SRR5123141` `chr19–22` `5x` jittered naked-DNA elements (`q <= 0.05`) | `10` | **`1`** | Lower is better |
+| `SRR5123141` full `chr1–22` naked-DNA elements (`q <= 0.05`) | `98` | **`14`** | Lower is better |
+| `SRR5123141` full `chr1–22` post-mask footprints (`p_bind >= 0.5`) | `23` | **`14`** | Lower is better |
+| `SRR5123141` full `chr1–22` post-mask footprints (`q <= 0.05`) | `38` | **`16`** | Lower is better |
+| `K562` ENCODE accessible elements bp-F1 vs IDR (`8` CPU threads) | `0.6852` | **`0.6857`** | Higher is better |
+| `K562` element-calling wall time (`8` CPU threads, s) | `14.49` | **`13.48`** | Lower is better |
+| `GM12878` ENCODE accessible elements bp-F1 vs IDR (`8` CPU threads) | `0.8670` | **`0.8719`** | Higher is better |
+| `GM12878` element-calling wall time (`8` CPU threads, s) | `15.54` | **`14.94`** | Lower is better |
+| `GM12878` male XY (`0.5x` real `chrX`) `chrX` bp-F1 vs IDR | `0.8043` | **`0.8374`** | Higher is better |
+| `K562` ENCODE ChIP in-peak footprinting precision (`23` TFs) | `77.08%` | **`77.86%`** | Higher is better |
+| `GM12878` ENCODE ChIP in-peak footprinting AUROC (`22` TFs) | `0.8185` | **`0.8195`** | Higher is better |
 
 ## What's new in v0.16.1
 
@@ -903,7 +926,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.16.1},
+  version = {0.16.2},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

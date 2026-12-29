@@ -230,6 +230,21 @@ def test_a_step_of_the_copy_number_is_no_place(fold, fragments):
 
 # ---- edges ----
 
+def test_window_search_matches_the_full_count_tail():
+    """A possible count at the exact tail probability must survive the search."""
+    rng = np.random.default_rng(23)
+    sample = survey(("chr1", 64 * 2500, background(rng, 8000, size=64 * 2500)))
+    sample.around[0][::7] = np.nan
+    count = sample.tracks[0].count.astype(float)
+    floor = np.float32(sample.chr_typical[0])
+    expected = np.fmax(sample.around[0], floor).astype(float)
+    dispersion = 1.0 + sample.chr_level[0] / sample.shape
+    for probability in (0.05, openness._chance(np.ceil(floor) + 2.0, float(floor), dispersion)):
+        sample.alpha = float(probability)
+        centres = np.flatnonzero((count > expected) & (openness._chance(count, expected, dispersion) <= probability))
+        pd.testing.assert_frame_equal(sample._runs(0), sample._best_windows(0, centres))
+
+
 def test_density_is_what_its_definition_says():
     """The largest blocks around a bin, then block after block how much denser the half with the bin is; the mean over all blocks that hold the bin."""
     rng, size, evenness = np.random.default_rng(20), 260, [3.0, 1.5, 8.0, 0.7, 2.0, 5.0, 0.2]
@@ -296,6 +311,40 @@ def test_order_of_chromosomes_and_fragments_does_not_matter():
     assert evenness[0] == evenness[1]
     a, b = (s.places.assign(chrom=[s.tracks[i].chrom for i in s.places["track"]])[key].sort_values(key[:2], ignore_index=True) for s in (a, b))
     assert a.equals(b)
+
+
+def test_chromosome_dosage_is_distinct_from_missing_sequence():
+    """The same loss of fragments can affect every domain or only the inaccessible half."""
+    block = 10 * openness.NEAR_BINS
+    size = 4 * block * openness.BIN_BP
+    start = np.arange(0, size, openness.BIN_BP // 2, dtype=np.int32)
+    full = np.column_stack([start, start + 30, np.zeros_like(start)])
+    copies = [(name, size, full) for name in ("a", "b")]
+    uniform = survey(*copies, ("c", size, full[::2]))
+    gap = survey(*copies, ("c", size, full[start < size // 2]))
+    # All broad-domain variation in the first sample lies between chromosomes;
+    # with a gap, half of it now lies within the chromosome of interest.
+    assert gap.chr_typical[2] / gap.typical == pytest.approx(0.75)
+
+    # If only the low-copy chromosome contributes eligible reference windows,
+    # its lower count must not be applied twice (at learning and scoring).
+    for a in uniform.around[:2]:
+        a.fill(np.nan)
+    uniform.around[2].fill(0.5 * uniform.chr_typical[2])
+    uniform._learn_closed(uniform.places.iloc[:0], None, (0, 0))
+    np.testing.assert_allclose(uniform.chr_level, (2 * uniform.reach + 1) * np.array([2, 2, 1]))
+    assert uniform.chr_typical[2] / uniform.typical == pytest.approx(0.5)
+
+
+def test_closed_tail_accounts_for_excess_in_the_neighborhood():
+    """At equal sequence preference the rare-count tail must respond to a higher local rate."""
+    sample = Survey.__new__(Survey)
+    sample.shape, sample.held = 2.0, 0.5
+    sample.chr_typical = sample.chr_level = np.array([2.0])
+    sample.around = [np.array([2.0, 4.0])]
+    places = pd.DataFrame({"expected": [2.0, 4.0], "best": [0, 1]})
+    chances = sample._chance_if_closed(0, places, np.array([50.0, 50.0]))
+    assert 0 < chances[0] < chances[1]
 
 
 def test_mitochondria_change_nothing_elsewhere():
@@ -561,3 +610,70 @@ def test_openness_native_abi_edge_guards():
     assert np.all(copies == -1.0)
     lib.intaglio_copies_within(*pointers(seq, beg, end, copies), 2, 8)
     assert copies[0] >= 1.0 and copies[1] == 1.0
+
+
+def test_dosage_edge_cases_single_and_zero_chrom():
+    """Single-chromosome surveys and empty companion contigs keep unit dosage with zero NaNs."""
+    rng = np.random.default_rng(16201)
+    frags = background(rng, 4000, size=64 * 2500)
+    s1 = survey(("chr1", 64 * 2500, frags))
+    assert np.allclose(s1.dosage, [1.0]) and np.all(np.isfinite(s1.chr_typical))
+    empty = np.zeros((0, 3), dtype=np.int32)
+    s2 = survey(("chr1", 64 * 2500, frags), ("chr_empty", 64 * 2500, empty))
+    assert len(s2.tracks) == 1 and np.allclose(s2.dosage, [1.0])
+
+
+def test_haploid_chrX_dosage_survives_heterogeneous_autosomes():
+    """Haploid 0.5x chrX must keep dosage near 0.5 even beside heterogeneous multi-domain autosomes."""
+    rng = np.random.default_rng(16202)
+    block = 10 * openness.NEAR_BINS
+    size = 8 * block * openness.BIN_BP
+    tracks = []
+    # 10 autosomes with strong 100-kb domain heterogeneity (0.25x to 3.0x blocks around mean 1.0)
+    mults = np.array([0.25, 0.5, 2.0, 3.0, 0.25, 1.5, 0.25, 0.25])
+    for idx in range(10):
+        parts = []
+        for b_i, m in enumerate(mults):
+            n_b = int(round(400 * m))
+            s = rng.integers(b_i * block * openness.BIN_BP, (b_i + 1) * block * openness.BIN_BP - 200, size=n_b, dtype=np.int32)
+            parts.append(np.column_stack([s, s + 150, np.zeros(n_b, dtype=np.int32)]))
+        tracks.append((f"chr{idx + 1}", size, np.vstack(parts)))
+    # Uniform haploid chrX at 0.5x nuclear rate with 6 planted peaks
+    n_x = 1600
+    sx = rng.integers(0, size - 200, size=n_x, dtype=np.int32)
+    x_bg = np.column_stack([sx, sx + 150, np.zeros(n_x, dtype=np.int32)])
+    x_peaks = np.vstack([around(rng, [100_000 + k * 80_000], 25, 0.3) for k in range(6)])
+    tracks.append(("chrX", size, np.vstack([x_bg, x_peaks])))
+    s = survey(*tracks)
+    assert s.dosage[-1] < 0.65, f"Expected haploid chrX dosage < 0.65, got {s.dosage[-1]}"
+    x_calls = s.places[(s.places["track"] == 10) & (s.places["qvalue"] <= s.alpha)]
+    assert len(x_calls) >= 5, f"Expected >=5/6 planted haploid chrX peaks, got {len(x_calls)}"
+
+
+def test_short_fragment_chrM_cannot_corrupt_nuclear_dosage_or_lengths():
+    """High-copy short-fragment chrM must not perturb nuclear dosage or leak into closed-chromatin lengths."""
+    rng = np.random.default_rng(16203)
+    block = 10 * openness.NEAR_BINS
+    size = 4 * block * openness.BIN_BP
+    # 3 nuclear contigs: 2 full + 1 with 50% missing sequence (gap dosage = 0.75)
+    start = np.arange(0, size, openness.BIN_BP // 2, dtype=np.int32)
+    full = np.column_stack([start, start + 180, np.zeros_like(start)])
+    gap = full[start < size // 2]
+    nuc_tracks = [("chr1", size, full), ("chr2", size, full), ("chr21", size, gap)]
+    s_nuc = survey(*nuc_tracks)
+    # Add high-copy short-fragment chrM (16.5 kb, nucleosome-free 40 bp fragments)
+    m_size = 16_569
+    m_n = int(0.15 * (2 * len(full) + len(gap)))
+    ms = rng.integers(0, m_size - 50, size=m_n, dtype=np.int32)
+    chrM = np.column_stack([ms, ms + 40, np.zeros(m_n, dtype=np.int32)])
+    s_mix = survey(*nuc_tracks, ("chrM", m_size, chrM))
+    # Zero cross-chromosome dosage leakage from chrM onto nuclear chromosomes
+    np.testing.assert_allclose(s_mix.chr_typical[:3], s_nuc.chr_typical[:3], rtol=1e-12, atol=1e-12)
+    # Zero chrM windows admitted to thin closed-chromatin reference & self.telling uncorrupted (Blocker 2)
+    assert np.all(s_mix.around[3] > s_mix.typical) or np.all(np.isnan(s_mix.around[3]))
+    # Also verify closed-length log-likelihood ratio (telling) stays close to nuclear-only baseline with planted peaks
+    p_nuc = [("chr1", size, np.vstack([full, around(rng, [50_000, 150_000, 250_000], 30, 0.4)])), ("chr2", size, full), ("chr21", size, gap)]
+    sn = survey(*p_nuc)
+    sm = survey(*p_nuc, ("chrM", m_size, chrM))
+    if sn.telling is not None and sm.telling is not None:
+        assert float(np.max(np.abs(sm.telling - sn.telling))) < 1.0

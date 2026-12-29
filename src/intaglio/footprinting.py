@@ -12,7 +12,7 @@ import scipy.sparse as sp
 from scipy.stats import norm, t as student_t
 
 from ._fp_chemistry import pack_field_table, predict_site_bias
-from ._fp_scoring import score_motif_a0_ref
+from ._fp_scoring import score_motif_shift_reference
 from ._native import _single_thread_blas, get_native_lib
 from .elements import call_accessible_elements
 from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
@@ -934,7 +934,7 @@ def _measure_panel(
             dna = np.concatenate([row[5] for row in parts])
             log_z = np.concatenate([row[6] for row in parts])
             parts.clear()
-            z_fp[idx], z_vspan[idx], z_acc[idx], qvals[idx], p_bind[idx] = score_motif_a0_ref(
+            z_fp[idx], z_vspan[idx], z_acc[idx], qvals[idx], p_bind[idx] = score_motif_shift_reference(
                 fields, idx, groups, dna, motifs_scan[j].log_odds,
                 raw14, mom, cert, log_z,
                 motif_a_bg[j], motif_kl_scale[j], p_acc0, T_bg_prior, alpha,

@@ -6180,7 +6180,7 @@ def test_v0161_symmetric_midpoint_strand_reversal_invariance():
 
 
 def test_v0161_finite_tn5_matched_mate_footprinting_invariances(tmp_path):
-    """Finite 21-bp strand-symmetric Tn5 field + matched-mate A0_ref footprinting must:
+    """Finite 21-bp strand-symmetric Tn5 field + matched-mate shift-reference footprinting must:
     (1) recover planted steric footprints across 2 chromosomes while calling 0 on pure unbound background;
     (2) be bit-exact invariant to chromosome order, motif order, and reverse-complement motif orientation;
     (3) preserve exact role-swap antisymmetry in differential_footprinting."""

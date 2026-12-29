@@ -467,8 +467,11 @@ class PbxReader:
         for k in ("offset", "size", "crc", "raw", "values"):
             if not isinstance(t.get(k), list) or len(t[k]) != n_sh:
                 raise PbxError(f"Malformed counts.cells[{k!r}] table")
-        width = int(t["index_width"])
-        codec = int(t["codec"])
+        try:
+            width = int(t["index_width"])
+            codec = int(t["codec"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PbxError(f"Malformed counts.cells metadata: {exc}") from exc
         for i in range(n_sh):
             a, b = starts[i], starts[i + 1]
             packed = self._fetch(self.data_offset + int(t["offset"][i]), int(t["size"][i]))
@@ -490,10 +493,17 @@ class PbxReader:
             return sparse.csr_matrix((self.n_cells, self.n_genes), dtype=np.float32)
 
         t_cells = c.get("cells")
+        if t_cells is not None:
+            try:
+                _cell_codec = int(t_cells["codec"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise PbxError(f"Malformed counts.cells codec: {exc}") from exc
+        else:
+            _cell_codec = -1
         can_use_cells = (
             not force_gene_fallback
             and t_cells is not None
-            and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
+            and (_cell_codec != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
             starts = _validate_starts(t_cells.get("start"), self.n_cells, "counts.cells")
@@ -525,8 +535,11 @@ class PbxReader:
         for k in ("offset", "size", "crc", "raw", "values"):
             if not isinstance(t_genes.get(k), list) or len(t_genes[k]) != n_sh:
                 raise PbxError(f"Malformed counts.genes[{k!r}] table")
-        width = int(t_genes["index_width"])
-        codec = int(t_genes["codec"])
+        try:
+            width = int(t_genes["index_width"])
+            codec = int(t_genes["codec"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PbxError(f"Malformed counts.genes metadata: {exc}") from exc
         total_nnz = int(sum(int(v) for v in t_genes["values"]))
         if total_nnz < 0:
             raise PbxError(f"Negative gene-shard nnz sum {total_nnz}")

@@ -1,6 +1,6 @@
 """Conditional matched-mate footprint scoring (shift-reference law).
 
-Implements the zero-heuristic A0_ref scoring law:
+Implements the zero-heuristic shift-reference scoring law:
 - Per-motif closed-control dispersion and exact compensated-Poisson Fourier tail
   certificates with Gauss-Legendre order-statistic competition and isotonic
   prospective rank-allocation pricing;
@@ -537,9 +537,9 @@ def _amount_reference(
 
 
 # -------------------------------------------------------------------------
-# 5. Complete A0_ref (F332 shift-reference) per-motif scorer
+# 5. Complete shift-reference compensated-Poisson per-motif scorer
 # -------------------------------------------------------------------------
-def score_motif_a0_ref(
+def score_motif_shift_reference(
     fields: dict,
     idx: np.ndarray,
     groups: List[np.ndarray],
@@ -555,7 +555,7 @@ def score_motif_a0_ref(
     t_bg_prior: float,
     alpha: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Score all sites of one motif under the exact A0_ref (F332 shift-reference) law."""
+    """Score all sites of one motif under the shift-reference compensated-Poisson law."""
     score = raw14[:, 0]
     info = raw14[:, 1]
     cuts = fields["total_cuts"][idx].astype(np.float64)

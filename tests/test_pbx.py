@@ -577,3 +577,24 @@ def test_pbx_hostile_validation_gene_svg_http_and_proteomics_sync(tmp_path: Path
 
     ds_nocnt = intaglio.from_pbx(p_prot, load_counts=False)
     assert len(ds_nocnt.gene_names) == ds_nocnt.X_leaf.shape[1] == 0
+
+
+def test_pbx_missing_shard_codec_or_index_width_raises_pbx_error(tmp_path: Path):
+    """Malformed counts.cells or counts.genes missing codec/index_width must raise PbxError cleanly."""
+    from intaglio._pbx import PbxError, PbxReader
+
+    X = sp.csr_matrix(np.array([[1, 0], [0, 2]], dtype=np.float32))
+    p = _write_synthetic_pbx(tmp_path / "valid.pbx", X, ["G0", "G1"], ["C0", "C1"], meta={"modality": "atac"})
+    with PbxReader(p) as r:
+        for sec, key, kw in (
+            ("cells", "codec", {}),
+            ("cells", "index_width", {}),
+            ("genes", "codec", {"force_gene_fallback": True}),
+            ("genes", "index_width", {"force_gene_fallback": True}),
+        ):
+            saved = r.directory["counts"][sec].pop(key)
+            try:
+                with pytest.raises(PbxError):
+                    r.read_counts_csr(**kw)
+            finally:
+                r.directory["counts"][sec][key] = saved

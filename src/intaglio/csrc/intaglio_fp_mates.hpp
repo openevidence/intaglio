@@ -944,7 +944,7 @@ static inline void span_counts(
     int32_t* out_T, int32_t* out_Nsp, int32_t* out_Nloc, int32_t* out_Nout,
     double* out_span_mean, double* out_span_var
 ) {
-    const int width = 2 * radius + 1;
+    const int64_t width = 2 * int64_t(radius) + 1;
     auto range_bounds = [](const int32_t* arr, int64_t n_arr, int64_t lo, int64_t hi)
         -> std::pair<const int32_t*, const int32_t*> {
         if (n_arr <= 0 || !arr || hi < INT32_MIN || lo > INT32_MAX || lo > hi) {
@@ -1099,7 +1099,7 @@ void intaglio_fp_span_counts(
     int32_t* out_T, int32_t* out_Nsp, int32_t* out_Nloc, int32_t* out_Nout,
     double* out_span_mean, double* out_span_var
 ) {
-    if (n_sites <= 0 || radius < 0 || n_cuts < 0 || n_frag < 0) return;
+    if (n_sites <= 0 || radius < 0 || radius > (1 << 23) || n_cuts < 0 || n_frag < 0) return;
     if (!center || !half_width || !out_T || !out_Nsp || !out_Nloc || !out_Nout || !out_span_mean || !out_span_var) {
         return;
     }
