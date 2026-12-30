@@ -91,12 +91,11 @@ Full version-by-version notes live in [`CHANGELOG.md`](CHANGELOG.md) and on [Git
 
 ```bibtex
 @software{tarashansky2026intaglio,
-  author  = {Tarashansky, Alexander},
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.16.2},
   url     = {https://github.com/openevidence/intaglio},
-  license = {MIT}
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
