@@ -80,7 +80,7 @@ def _merge_intervals(iv: List[Tuple[int, int]]) -> List[List[int]]:
     return out
 
 
-def _bp_f1(called_df: pd.DataFrame, bed_path: Path) -> Dict[str, Any]:
+def _bp_f1(called_df: pd.DataFrame, bed_path: Path, valid_chroms: Optional[set] = None) -> Dict[str, Any]:
     ref: Dict[str, List[Tuple[int, int]]] = {}
     opener = gzip.open if str(bed_path).endswith(".gz") else open
     with opener(bed_path, "rt", encoding="utf-8") as fh:
@@ -89,11 +89,16 @@ def _bp_f1(called_df: pd.DataFrame, bed_path: Path) -> Dict[str, Any]:
                 continue
             p = line.split("\t")
             if len(p) >= 3:
+                if valid_chroms is not None and p[0] not in valid_chroms:
+                    continue
                 ref.setdefault(p[0], []).append((int(p[1]), int(p[2])))
     sig = called_df[called_df["significant"]] if "significant" in called_df.columns else called_df
     cal: Dict[str, List[Tuple[int, int]]] = {}
     for ch, s, e in zip(sig["chrom"], sig["start"], sig["end"]):
-        cal.setdefault(str(ch), []).append((int(s), int(e)))
+        ch_s = str(ch)
+        if valid_chroms is not None and ch_s not in valid_chroms:
+            continue
+        cal.setdefault(ch_s, []).append((int(s), int(e)))
     tot_c = tot_r = tot_ov = 0
     for ch in set(ref) | set(cal):
         mc = _merge_intervals(cal.get(ch, []))
@@ -303,7 +308,7 @@ def run_encode_public(data_dir: Path) -> Dict[str, Any]:
         ds = intaglio.from_bam(bam_p, chrom_sizes=cs_auto, barcode_tag=None, fasta_path=fa_p)
         el = intaglio.call_accessible_elements(ds, alpha=0.05)
         wall = time.perf_counter() - t0
-        m = _bp_f1(el, idr_p)
+        m = _bp_f1(el, idr_p, valid_chroms=set(cs_auto))
         m["wall_s"] = round(wall, 2)
         m["vmhwm_mib"] = _vmhwm_mib()
         out[name] = {"intaglio": m}
@@ -322,7 +327,7 @@ def run_encode_public(data_dir: Path) -> Dict[str, Any]:
             np_f = macs_dir / f"{name}_peaks.narrowPeak"
             mdf = pd.read_csv(np_f, sep="\t", header=None, usecols=[0, 1, 2], names=["chrom", "start", "end"])
             mdf = mdf[mdf["chrom"].isin(cs_auto)]
-            mm = _bp_f1(mdf, idr_p)
+            mm = _bp_f1(mdf, idr_p, valid_chroms=set(cs_auto))
             mm["wall_s"] = round(mw, 2)
             out[name]["macs3"] = mm
         else:
