@@ -230,6 +230,7 @@ def align_fastqs(
     tn5_shift: bool = True,
     exclude_organelle: bool = False,
     strict_barcode_qc: bool = False,
+    barcode_suffix: str = "auto",
     threads: int = 0,
 ) -> Dict[str, Any]:
     """Align paired-end scATAC, 10x Multiome, combinatorial ATAC, or bulk ATAC FASTQs directly to `fragments.tsv.gz`.
@@ -257,28 +258,54 @@ def align_fastqs(
 
     len_hist = np.zeros(1024, dtype=np.int64)
     err = ctypes.create_string_buffer(512)
-    ptr = lib.intaglio_aligner_run(
-        os.fsencode(str(index_path)),
-        _pack_nul(r1_list),
-        ctypes.c_int32(len(r1_list)),
-        _pack_nul(r2_list),
-        ctypes.c_int32(len(r2_list)),
-        _pack_nul(cb_list),
-        ctypes.c_int32(len(cb_list)),
-        os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
-        b"",
-        _pack_nul(wl_paths),
-        _pack_nul(wl_names),
-        ctypes.c_int32(len(wl_paths)),
-        ctypes.c_int32(int(min_mapq)),
-        ctypes.c_int32(int(max_insert)),
-        ctypes.c_int32(1 if tn5_shift else 0),
-        ctypes.c_int32(1 if exclude_organelle else 0),
-        ctypes.c_int32(1 if strict_barcode_qc else 0),
-        ctypes.c_int32(int(threads)),
-        len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        err,
-    )
+    sfx_bytes = ("" if barcode_suffix is None else str(barcode_suffix)).encode("utf-8")
+    if hasattr(lib, "intaglio_aligner_run_ex"):
+        ptr = lib.intaglio_aligner_run_ex(
+            os.fsencode(str(index_path)),
+            _pack_nul(r1_list),
+            ctypes.c_int32(len(r1_list)),
+            _pack_nul(r2_list),
+            ctypes.c_int32(len(r2_list)),
+            _pack_nul(cb_list),
+            ctypes.c_int32(len(cb_list)),
+            os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+            b"",
+            _pack_nul(wl_paths),
+            _pack_nul(wl_names),
+            ctypes.c_int32(len(wl_paths)),
+            ctypes.c_int32(int(min_mapq)),
+            ctypes.c_int32(int(max_insert)),
+            ctypes.c_int32(1 if tn5_shift else 0),
+            ctypes.c_int32(1 if exclude_organelle else 0),
+            ctypes.c_int32(1 if strict_barcode_qc else 0),
+            ctypes.c_int32(int(threads)),
+            sfx_bytes,
+            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            err,
+        )
+    else:
+        ptr = lib.intaglio_aligner_run(
+            os.fsencode(str(index_path)),
+            _pack_nul(r1_list),
+            ctypes.c_int32(len(r1_list)),
+            _pack_nul(r2_list),
+            ctypes.c_int32(len(r2_list)),
+            _pack_nul(cb_list),
+            ctypes.c_int32(len(cb_list)),
+            os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+            b"",
+            _pack_nul(wl_paths),
+            _pack_nul(wl_names),
+            ctypes.c_int32(len(wl_paths)),
+            ctypes.c_int32(int(min_mapq)),
+            ctypes.c_int32(int(max_insert)),
+            ctypes.c_int32(1 if tn5_shift else 0),
+            ctypes.c_int32(1 if exclude_organelle else 0),
+            ctypes.c_int32(1 if strict_barcode_qc else 0),
+            ctypes.c_int32(int(threads)),
+            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            err,
+        )
     from . import __version__ as _tool_version
     meta = _consume_json_ptr(lib, ptr, err)
     meta["len_hist"] = len_hist
@@ -322,6 +349,9 @@ def from_fastqs(
     tn5_shift: bool = True,
     exclude_organelle: bool = True,
     strict_barcode_qc: bool = False,
+    barcode_suffix: str = "auto",
+    tss_df: Optional[Any] = None,
+    elements_df: Optional[Any] = None,
     threads: int = 0,
 ) -> ChromatinDataset:
     """Zero-copy direct streaming from raw FASTQs into a full-fidelity INTAGLIO `ChromatinDataset`.
@@ -356,86 +386,60 @@ def from_fastqs(
     chrom_lengths = {c["name"]: int(c["length"]) for c in idx_info["contigs"]}
     n_chroms = len(chroms)
 
-    # Giant single-contig genomes (>= 2^31 bp) route cleanly through 64-bit fragment ingestion
-    if max(chrom_lengths.values(), default=0) >= (1 << 31):
-        from .fragments import ingest_fragments as _ingest_fragments
-        tmp_frag_path: Optional[Path] = None
-        try:
-            frag_target = Path(out_fragments) if out_fragments is not None else (Path(shard_dir_str) / "_tmp_64bit_frags.tsv")
-            if out_fragments is None:
-                tmp_frag_path = frag_target
-            meta64 = align_fastqs(
-                r1=r1_list, r2=r2_list, index_path=index_path, cb=cb_list or None,
-                out_fragments=frag_target, whitelist=whitelist, min_mapq=min_mapq,
-                max_insert=max_insert, tn5_shift=tn5_shift,
-                exclude_organelle=exclude_organelle, strict_barcode_qc=strict_barcode_qc,
-                threads=threads,
-            )
-            if role_info is not None:
-                meta64["stream_roles"] = role_info
-            if int(meta64.get("unique_fragments", 0)) == 0:
-                raise RuntimeError("No fragments mapped to reference genome.")
-            import gzip as _gzip
-            bc_counts: Dict[str, int] = {}
-            _op = _gzip.open if str(frag_target).endswith(".gz") else open
-            with _op(frag_target, "rt", encoding="utf-8") as _fh:
-                for _ln in _fh:
-                    _ps = _ln.rstrip("\n").split("\t")
-                    if len(_ps) >= 4:
-                        bc_counts[_ps[3]] = bc_counts.get(_ps[3], 0) + 1
-            kept_bcs = [b for b, c in sorted(bc_counts.items()) if c >= int(min_frags_per_cell)]
-            if not kept_bcs:
-                raise RuntimeError(f"No barcodes passed min_frags_per_cell={min_frags_per_cell}.")
-            ds64 = _ingest_fragments(
-                frag_path=frag_target,
-                barcodes=kept_bcs,
-                chrom_sizes=chrom_lengths,
-                fasta_path=fasta_path,
-                shard_dir=shard_dir_str,
-                store_dir=store_dir,
-                leaf_bp=leaf_bp,
-                min_leaf_count=min_leaf_count,
-            )
-            if temp_shard_owned and getattr(ds64, "shard_dir", None) != shard_dir_str:
-                shutil.rmtree(shard_dir_str, ignore_errors=True)
-            else:
-                ds64._temp_shard_owned = temp_shard_owned
-            ds64.align_meta = meta64  # type: ignore[attr-defined]
-            ds64.provenance = meta64.get("provenance")
-            return ds64
-        except Exception:
-            if temp_shard_owned:
-                shutil.rmtree(shard_dir_str, ignore_errors=True)
-            raise
-        finally:
-            if tmp_frag_path is not None:
-                tmp_frag_path.unlink(missing_ok=True)
+    # Native C++20 direct shards adapt automatically to int32 (<=2.14 Gb) or SHARD64_MAGIC int64 (>2.15 Gb)
+    # while preserving exact per-cell organelle QC counts even when exclude_organelle=True.
 
     len_hist = np.zeros(1024, dtype=np.int64)
     err = ctypes.create_string_buffer(512)
     try:
-        ptr = lib.intaglio_aligner_run(
-            os.fsencode(str(index_path)),
-            _pack_nul(r1_list),
-            ctypes.c_int32(len(r1_list)),
-            _pack_nul(r2_list),
-            ctypes.c_int32(len(r2_list)),
-            _pack_nul(cb_list),
-            ctypes.c_int32(len(cb_list)),
-            os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
-            os.fsencode(shard_dir_str),
-            _pack_nul(wl_paths),
-            _pack_nul(wl_names),
-            ctypes.c_int32(len(wl_paths)),
-            ctypes.c_int32(int(min_mapq)),
-            ctypes.c_int32(int(max_insert)),
-            ctypes.c_int32(1 if tn5_shift else 0),
-            ctypes.c_int32(1 if exclude_organelle else 0),
-            ctypes.c_int32(1 if strict_barcode_qc else 0),
-            ctypes.c_int32(int(threads)),
-            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            err,
-        )
+        sfx_bytes = ("" if barcode_suffix is None else str(barcode_suffix)).encode("utf-8")
+        if hasattr(lib, "intaglio_aligner_run_ex"):
+            ptr = lib.intaglio_aligner_run_ex(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                os.fsencode(shard_dir_str),
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                sfx_bytes,
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
+        else:
+            ptr = lib.intaglio_aligner_run(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                os.fsencode(shard_dir_str),
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
         meta = _consume_json_ptr(lib, ptr, err)
         if role_info is not None:
             meta["stream_roles"] = role_info
@@ -450,9 +454,17 @@ def from_fastqs(
         cell_nfrag = np.fromfile(sdir / "direct_cell_nfrag.bin", dtype=np.uint64).astype(np.float64)
         cell_collisions = np.fromfile(sdir / "direct_cell_collisions.bin", dtype=np.uint64).astype(np.int64)
         cell_gc_moments = np.fromfile(sdir / "direct_cell_gc_moments.bin", dtype=np.float64).reshape(n_cells, 4)
+        qc_bin = sdir / "direct_cell_qc_counts.bin"
+        if qc_bin.exists() and qc_bin.stat().st_size == n_cells * 3 * 8:
+            qc_tri = np.fromfile(qc_bin, dtype=np.uint64).reshape(n_cells, 3)
+            cell_mito = qc_tri[:, 0].astype(np.int64)
+            cell_nfr = qc_tri[:, 1].astype(np.int64)
+            cell_mono = qc_tri[:, 2].astype(np.int64)
+        else:
+            cell_mito, cell_nfr, cell_mono = None, None, None
 
         # Clean up small sidecar transfer files inside shard_dir
-        for fn in ("direct_barcodes.txt", "direct_cell_nfrag.bin", "direct_cell_collisions.bin", "direct_cell_gc_moments.bin"):
+        for fn in ("direct_barcodes.txt", "direct_cell_nfrag.bin", "direct_cell_collisions.bin", "direct_cell_gc_moments.bin", "direct_cell_qc_counts.bin"):
             (sdir / fn).unlink(missing_ok=True)
 
         bc_arr = np.asarray(barcodes, dtype=object)
@@ -465,30 +477,57 @@ def from_fastqs(
                 n_kept = int(np.sum(keep))
                 old_to_new[keep] = np.arange(n_kept, dtype=np.int32)
                 # Remap & filter binary shards in-place so shard cell_idx stays 100% consistent with ds.barcodes
+                from .fragments import _SHARD64_MAGIC, _shard_is_i64
                 has_pooled = n_chroms > 256
                 direct_limit = 255 if has_pooled else n_chroms
                 for cid in range(direct_limit):
                     cp = sdir / f"chr_{cid}.bin"
                     if cp.exists() and cp.stat().st_size > 0:
-                        raw_a = np.fromfile(cp, dtype=np.int32).reshape(-1, 3)
-                        mapped = old_to_new[raw_a[:, 2]]
-                        sel = mapped >= 0
-                        raw_a = raw_a[sel].copy() if not np.all(sel) else raw_a.copy()
-                        raw_a[:, 2] = mapped[sel] if not np.all(sel) else mapped
-                        raw_a.tofile(cp)
+                        if _shard_is_i64(cp):
+                            raw_a = np.fromfile(cp, dtype=np.int64, offset=24).reshape(-1, 3)
+                            mapped = old_to_new[raw_a[:, 2].astype(np.int64)]
+                            sel = mapped >= 0
+                            raw_a = raw_a[sel].copy() if not np.all(sel) else raw_a.copy()
+                            raw_a[:, 2] = (mapped[sel] if not np.all(sel) else mapped).astype(np.int64)
+                            with open(cp, "wb") as sf:
+                                np.array([_SHARD64_MAGIC, 1, 0], dtype=np.int64).tofile(sf)
+                                if raw_a.size:
+                                    raw_a.tofile(sf)
+                        else:
+                            raw_a = np.fromfile(cp, dtype=np.int32).reshape(-1, 3)
+                            mapped = old_to_new[raw_a[:, 2]]
+                            sel = mapped >= 0
+                            raw_a = raw_a[sel].copy() if not np.all(sel) else raw_a.copy()
+                            raw_a[:, 2] = mapped[sel] if not np.all(sel) else mapped
+                            raw_a.tofile(cp)
                 if has_pooled:
                     pp = sdir / "chr_pooled.bin"
                     if pp.exists() and pp.stat().st_size > 0:
-                        raw_p = np.fromfile(pp, dtype=np.int32).reshape(-1, 4)
-                        mapped = old_to_new[raw_p[:, 2]]
-                        sel = mapped >= 0
-                        raw_p = raw_p[sel].copy()
-                        raw_p[:, 2] = mapped[sel]
-                        raw_p.tofile(pp)
+                        if _shard_is_i64(pp):
+                            raw_p = np.fromfile(pp, dtype=np.int64, offset=32).reshape(-1, 4)
+                            mapped = old_to_new[raw_p[:, 2].astype(np.int64)]
+                            sel = mapped >= 0
+                            raw_p = raw_p[sel].copy()
+                            raw_p[:, 2] = mapped[sel].astype(np.int64)
+                            with open(pp, "wb") as pf:
+                                np.array([_SHARD64_MAGIC, 1, 0, 0], dtype=np.int64).tofile(pf)
+                                if raw_p.size:
+                                    raw_p.tofile(pf)
+                        else:
+                            raw_p = np.fromfile(pp, dtype=np.int32).reshape(-1, 4)
+                            mapped = old_to_new[raw_p[:, 2]]
+                            sel = mapped >= 0
+                            raw_p = raw_p[sel].copy()
+                            raw_p[:, 2] = mapped[sel]
+                            raw_p.tofile(pp)
                 bc_arr = bc_arr[keep]
                 cell_nfrag = cell_nfrag[keep]
                 cell_collisions = cell_collisions[keep]
                 cell_gc_moments = cell_gc_moments[keep]
+                if cell_mito is not None:
+                    cell_mito = cell_mito[keep]
+                    cell_nfr = cell_nfr[keep]
+                    cell_mono = cell_mono[keep]
                 n_cells = n_kept
 
         physics = infer_fragment_physics(len_hist)
@@ -548,6 +587,15 @@ def from_fastqs(
         leaf_width_bp = np.full(leaf_chrom_idx.size, actual_leaf_bp, dtype=np.int32)
         leaf_gc = np.concatenate(leaf_gc_list)
 
+        from .qc import build_initial_cell_qc, compute_cell_qc
+        qc_init = build_initial_cell_qc(
+            bc_arr,
+            cell_nfrag,
+            cell_mito_nfrag=cell_mito,
+            cell_nfr_nfrag=cell_nfr,
+            cell_mono_nfrag=cell_mono,
+            mito_included_in_nfrag=(not exclude_organelle),
+        )
         ds = ChromatinDataset(
             X_leaf=X_leaf,
             barcodes=bc_arr,
@@ -564,7 +612,10 @@ def from_fastqs(
             shard_dir=shard_dir_str,
             fasta_path=str(fasta_path) if fasta_path is not None else None,
             _temp_shard_owned=temp_shard_owned,
+            cell_qc=qc_init,
         )
+        if tss_df is not None or elements_df is not None:
+            compute_cell_qc(ds, tss_df=tss_df, elements_df=elements_df)
         from . import __version__ as _tool_version
         meta["provenance"] = build_alignment_provenance(
             tool_version=_tool_version,

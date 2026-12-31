@@ -109,6 +109,37 @@ def scan_motifs_in_regions(
         return {}
 
     merged_s, merged_e = _merge_spans(region_starts, region_ends, seq_len)
+    if merged_s.size == 0:
+        return {}
+    if int(merged_e[-1]) > np.iinfo(np.int32).max:
+        agg: Dict[int, Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]] = {}
+        win_bp = 1_500_000_000
+        pad_m = max((int(mt.prob.shape[0]) for mt in motifs), default=32) + 8
+        w0 = int(merged_s[0])
+        while w0 < int(merged_e[-1]):
+            w1 = min(seq_len, w0 + win_bp)
+            p0 = max(0, w0 - pad_m)
+            p1 = min(seq_len, w1 + pad_m)
+            m = (merged_e > p0) & (merged_s < p1)
+            if np.any(m):
+                sub_s = np.maximum(merged_s[m], p0) - p0
+                sub_e = np.minimum(merged_e[m], p1) - p0
+                sub_hits = scan_motifs_in_regions(
+                    seq_bytes[p0:p1], sub_s, sub_e, motifs, max_sites_per_motif_chrom=max_sites_per_motif_chrom
+                )
+                for midx, (c_loc, sc_loc, st_loc) in sub_hits.items():
+                    c_glob = c_loc.astype(np.int64) + p0
+                    keep_w = (c_glob >= w0) & (c_glob < w1)
+                    if np.any(keep_w):
+                        entry = agg.setdefault(midx, ([], [], []))
+                        entry[0].append(c_glob[keep_w])
+                        entry[1].append(sc_loc[keep_w])
+                        entry[2].append(st_loc[keep_w])
+            w0 = w1
+        return {
+            midx: (np.concatenate(cs), np.concatenate(scs), np.concatenate(sts))
+            for midx, (cs, scs, sts) in agg.items()
+        }
     total_len = int(np.sum(merged_e - merged_s + 32))
     cat_seq = np.full(total_len, -1, dtype=np.int8)
     cat_pos = np.full(total_len, -1, dtype=np.int32)
@@ -402,9 +433,24 @@ def _compute_sbb_binding_posterior(
 
 
 def _dedup_frags_96bit(frags: np.ndarray, lib=None) -> np.ndarray:
-    """In-place 96-bit (start, end, cell_id) PCR duplicate removal with exact NumPy fallback."""
+    """In-place 96-bit (int32) or 192-bit (int64) (start, end, cell_id) PCR duplicate removal."""
     if frags.shape[0] <= 1:
         return frags
+    if frags.dtype == np.int64:
+        if lib is not None and hasattr(lib, "intaglio_dedup_frags_inplace_i64"):
+            if not frags.flags.writeable or not frags.flags.c_contiguous:
+                frags = np.ascontiguousarray(frags, dtype=np.int64).copy()
+            n_uniq = int(
+                lib.intaglio_dedup_frags_inplace_i64(
+                    frags.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    ctypes.c_int64(frags.shape[0]),
+                )
+            )
+            return frags[:n_uniq] if n_uniq < frags.shape[0] else frags
+        f_c = np.ascontiguousarray(frags, dtype=np.int64)
+        f_view = f_c.view(np.dtype([("s", "<i8"), ("e", "<i8"), ("c", "<i8")])).ravel()
+        u = np.unique(f_view)
+        return np.ascontiguousarray(u.view(np.int64).reshape(-1, 3))
     if lib is not None and hasattr(lib, "intaglio_dedup_frags_inplace"):
         if not frags.flags.writeable or not frags.flags.c_contiguous or frags.dtype != np.int32:
             frags = np.ascontiguousarray(frags, dtype=np.int32).copy()
@@ -588,11 +634,14 @@ def footprint_tfs(
     )
 
     if out_dir is not None:
+        from .export import export_footprint_beds
         od = Path(out_dir)
         od.mkdir(parents=True, exist_ok=True)
         for mid, sub_df in df.groupby("motif_id", sort=False):
             safe_id = str(mid).replace("/", "_")
             sub_df.to_csv(od / f"{safe_id}_sites.tsv.gz", sep="\t", index=False, compression="gzip")
+        motif_widths = {str(m.motif_id): int(m.prob.shape[0]) for m in motifs}
+        export_footprint_beds(df, od, motif_widths=motif_widths, alpha=alpha, chrom_order=dataset.chroms)
 
     return df, summary
 
@@ -663,9 +712,10 @@ def _measure_panel(
         frags_mm = read_chrom_shard(dataset.shard_dir, cid, n_chroms_total, memmap=True)
         if frags_mm.shape[0] == 0:
             continue
+        cdtype = np.int64 if frags_mm.dtype == np.int64 else np.int32
         frags = np.ascontiguousarray(
             frags_mm[cell_mask[frags_mm[:, 2]]] if cell_mask is not None else frags_mm,
-            dtype=np.int32,
+            dtype=cdtype,
         )
         if frags.shape[0] == 0:
             continue
@@ -777,7 +827,7 @@ def _measure_panel(
 
         for m_idx, (centers, pwm_sc, strands) in hits_map.items():
             ok = (centers >= R_nfr + 12) & (centers < clen - R_nfr - 12)
-            centers = np.ascontiguousarray(centers[ok], dtype=np.int32)
+            centers = np.ascontiguousarray(centers[ok], dtype=np.int64)
             pwm_sc = pwm_sc[ok]
             st_ok = strands[ok]
             if centers.size == 0:
@@ -857,17 +907,45 @@ def _measure_panel(
             lo_f_n, lo_r_n = lo_nats_pairs[m_idx]
             out_logZ = np.empty(centers.size, dtype=np.float64)
             if hasattr(lib, "intaglio_nfr_partition_sites"):
-                lib.intaglio_nfr_partition_sites(
-                    chrom_lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                    ctypes.c_int64(chrom_lut.size),
-                    centers.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    ctypes.c_int32(centers.size),
-                    lo_f_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    lo_r_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    ctypes.c_int32(lo_f_n.shape[0]),
-                    ctypes.c_int32(nfr_max),
-                    out_logZ.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                )
+                pad_z = int(nfr_max) + int(lo_f_n.shape[0]) + 32
+                if int(centers.max()) <= np.iinfo(np.int32).max - pad_z:
+                    c_i32 = np.ascontiguousarray(centers, dtype=np.int32)
+                    lib.intaglio_nfr_partition_sites(
+                        chrom_lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                        ctypes.c_int64(chrom_lut.size),
+                        c_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        ctypes.c_int32(c_i32.size),
+                        lo_f_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        lo_r_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        ctypes.c_int32(lo_f_n.shape[0]),
+                        ctypes.c_int32(nfr_max),
+                        out_logZ.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    )
+                else:
+                    win_bp = 1_500_000_000
+                    n_lut = int(chrom_lut.size)
+                    for w0 in range(0, n_lut, win_bp):
+                        w1 = min(n_lut, w0 + win_bp)
+                        m = (centers >= w0) & (centers < w1)
+                        if not np.any(m):
+                            continue
+                        p0 = max(0, w0 - pad_z)
+                        p1 = min(n_lut, w1 + pad_z)
+                        sub_lut = np.ascontiguousarray(chrom_lut[p0:p1], dtype=np.int8)
+                        loc_c = np.ascontiguousarray(centers[m] - p0, dtype=np.int32)
+                        sub_z = np.empty(loc_c.size, dtype=np.float64)
+                        lib.intaglio_nfr_partition_sites(
+                            sub_lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                            ctypes.c_int64(sub_lut.size),
+                            loc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                            ctypes.c_int32(loc_c.size),
+                            lo_f_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            lo_r_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            ctypes.c_int32(lo_f_n.shape[0]),
+                            ctypes.c_int32(nfr_max),
+                            sub_z.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        )
+                        out_logZ[m] = sub_z
             else:
                 out_logZ = _nfr_partition_sites_numpy(chrom_lut, centers, lo_f_n, lo_r_n, nfr_max)
 

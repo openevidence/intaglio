@@ -91,11 +91,29 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i64_p, c_i64_p, c_i64_p, ctypes.c_char_p,
     ]
     lib.intaglio_stream_fragments_to_bins.restype = ctypes.c_int64
+    if hasattr(lib, "intaglio_stream_fragments_to_bins_ex"):
+        lib.intaglio_stream_fragments_to_bins_ex.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32,
+            ctypes.c_char_p, c_i64_p, c_i64_p, ctypes.c_int32, ctypes.c_int32,
+            c_i64_p, c_i64_p, c_i64_p,
+            c_i64_p, c_i64_p, c_i64_p, ctypes.c_int32,
+            ctypes.c_char_p,
+        ]
+        lib.intaglio_stream_fragments_to_bins_ex.restype = ctypes.c_int64
     lib.intaglio_stream_bam_to_bins.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_int32,
         ctypes.c_char_p, c_i64_p, ctypes.c_int32, c_i64_p, c_i64_p, c_i64_p, ctypes.c_char_p,
     ]
     lib.intaglio_stream_bam_to_bins.restype = ctypes.c_int64
+    if hasattr(lib, "intaglio_stream_bam_to_bins_ex"):
+        lib.intaglio_stream_bam_to_bins_ex.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_char_p, ctypes.c_int32,
+            ctypes.c_char_p, c_i64_p, ctypes.c_int32,
+            c_i64_p, c_i64_p, c_i64_p,
+            c_i64_p, c_i64_p, c_i64_p, ctypes.c_char_p,
+        ]
+        lib.intaglio_stream_bam_to_bins_ex.restype = ctypes.c_int64
     lib.intaglio_bam_barcodes.argtypes = [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, c_i64_p, ctypes.c_int32, ctypes.c_char_p,
     ]
@@ -107,6 +125,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i64_p, c_f64_p,
     ]
     lib.intaglio_shard_gc_and_bin_counts.restype = ctypes.c_int64
+    if hasattr(lib, "intaglio_shard_gc_and_bin_counts_i64"):
+        lib.intaglio_shard_gc_and_bin_counts_i64.argtypes = [
+            c_i64_p, ctypes.c_int64, c_u8_p, ctypes.c_int64,
+            ctypes.c_int32, ctypes.c_int64, ctypes.c_int32,
+            c_i64_p, c_f64_p,
+        ]
+        lib.intaglio_shard_gc_and_bin_counts_i64.restype = ctypes.c_int64
 
     if hasattr(lib, "intaglio_count_kmers"):
         lib.intaglio_count_kmers.argtypes = [c_u8_p, c_i64_p, c_i32_p, c_i64_p, c_i64_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
@@ -115,6 +140,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         lib.intaglio_sum_kmers.restype = None
         lib.intaglio_count_lengths.argtypes = [c_i32_p, c_i32_p, c_i32_p, c_u8_p, c_i64_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
         lib.intaglio_count_lengths.restype = None
+    if hasattr(lib, "intaglio_count_lengths_i64"):
+        lib.intaglio_count_lengths_i64.argtypes = [c_i64_p, c_i64_p, c_i32_p, c_u8_p, c_i64_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        lib.intaglio_count_lengths_i64.restype = None
 
     lib.intaglio_count_tn5_bias_chrom.argtypes = [
         c_i32_p, ctypes.c_int64, c_u8_p, ctypes.c_int64,
@@ -122,6 +150,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
     ]
     lib.intaglio_count_tn5_bias_chrom.restype = ctypes.c_int64
+    if hasattr(lib, "intaglio_count_tn5_bias_chrom_i64"):
+        lib.intaglio_count_tn5_bias_chrom_i64.argtypes = [
+            c_i64_p, ctypes.c_int64, c_u8_p, ctypes.c_int64,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_f64_p, c_f64_p,
+        ]
+        lib.intaglio_count_tn5_bias_chrom_i64.restype = ctypes.c_int64
 
     if hasattr(lib, "intaglio_score_tn5_track_chrom"):
         lib.intaglio_score_tn5_track_chrom.argtypes = [
@@ -171,6 +206,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "intaglio_dedup_frags_inplace"):
         lib.intaglio_dedup_frags_inplace.argtypes = [c_i32_p, ctypes.c_int64]
         lib.intaglio_dedup_frags_inplace.restype = ctypes.c_int64
+    if hasattr(lib, "intaglio_dedup_frags_inplace_i64"):
+        lib.intaglio_dedup_frags_inplace_i64.argtypes = [c_i64_p, ctypes.c_int64]
+        lib.intaglio_dedup_frags_inplace_i64.restype = ctypes.c_int64
 
     if hasattr(lib, "intaglio_give_back_memory"):
         lib.intaglio_give_back_memory.argtypes, lib.intaglio_give_back_memory.restype = [], None
@@ -305,6 +343,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
             c_i64_p, c_cp,
         ]
         lib.intaglio_aligner_run.restype = c_vp
+        if hasattr(lib, "intaglio_aligner_run_ex"):
+            lib.intaglio_aligner_run_ex.argtypes = [
+                c_cp, c_cp, c_i32, c_cp, c_i32, c_cp, c_i32, c_cp, c_cp,
+                c_cp, c_cp, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,
+                c_cp, c_i64_p, c_cp,
+            ]
+            lib.intaglio_aligner_run_ex.restype = c_vp
 
     if hasattr(lib, "intaglio_aj2_block_eigs"):
         vp = ctypes.c_void_p

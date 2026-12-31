@@ -180,14 +180,34 @@ def parse_meme_motifs(
     return motifs
 
 
+_MITO_RE = re.compile(
+    r"(?:^chrM$|^chrMT$|^MT$|^M$|^NC_012920|^NC_005089|^NC_024511|^NC_001328)",
+    re.IGNORECASE,
+)
+
 _NON_CANONICAL_RE = re.compile(
     r"(?:^chrM$|^chrMT$|^MT$|^M$|^chrEBV$|^EBV$|^NC_012920|^NC_005089|^NC_024511|^NC_001328|_random$|_alt$|_fix$|^chrUn|^Un_|^GL\d|^KI\d|^JH\d|^KZ\d|^NW_)",
     re.IGNORECASE,
 )
 
 
-def load_chrom_sizes(path: str | Path, canonical_only: bool = True) -> Dict[str, int]:
-    """Load chrom.sizes supporting UCSC (chr1), Ensembl (1), NCBI (NC_*), fly (2L), worm (I), and plant (Chr1) names."""
+def is_mito_chrom(name: str) -> bool:
+    """Return True if a contig name is a standard mitochondrial genome contig (chrM/MT/NC_012920/etc.)."""
+    return bool(_MITO_RE.search(str(name)))
+
+
+def load_chrom_sizes(
+    path: str | Path,
+    canonical_only: bool = True,
+    *,
+    include_mito: bool = False,
+) -> Dict[str, int]:
+    """Load chrom.sizes supporting UCSC (chr1), Ensembl (1), NCBI (NC_*), fly (2L), worm (I), and plant (Chr1) names.
+
+    When ``canonical_only=True`` (default), unplaced/alt/random scaffolds and mitochondrial contigs are excluded
+    from nuclear tile matrices (mitochondrial reads are still counted automatically during fragment/BAM ingestion
+    for ``dataset.cell_qc['mito_fraction']``). Pass ``include_mito=True`` to retain mitochondrial contigs explicitly.
+    """
     all_out: Dict[str, int] = {}
     canon_out: Dict[str, int] = {}
     with open(path, "r") as f:
@@ -202,7 +222,7 @@ def load_chrom_sizes(path: str | Path, canonical_only: bool = True) -> Dict[str,
                 continue
             c, L = parts[0], int(parts[1])
             all_out[c] = L
-            if not _NON_CANONICAL_RE.search(c):
+            if not _NON_CANONICAL_RE.search(c) or (include_mito and is_mito_chrom(c)):
                 canon_out[c] = L
     if not canonical_only:
         return all_out

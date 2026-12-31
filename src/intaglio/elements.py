@@ -250,9 +250,11 @@ def _open_places(dataset: ChromatinDataset, cell_mask: Optional[np.ndarray], alp
 
     def read(cid: int) -> Track:
         frags = read_chrom_shard(dataset.shard_dir, cid, len(dataset.chroms), memmap=True)
-        frags = np.array(frags[:, :3] if mask is None else frags[mask[frags[:, 2]], :3], dtype=np.int32, order="C", copy=True)
         chrom = dataset.chroms[cid]
-        return Track.of(chrom, int(dataset.chrom_lengths[chrom]), _dedup_frags_96bit(frags, lib), reach)
+        clen = int(dataset.chrom_lengths[chrom])
+        cdtype = np.int64 if (frags.dtype == np.int64 or clen > np.iinfo(np.int32).max) else np.int32
+        frags = np.array(frags[:, :3] if mask is None else frags[mask[frags[:, 2]], :3], dtype=cdtype, order="C", copy=True)
+        return Track.of(chrom, clen, _dedup_frags_96bit(frags, lib), reach)
 
     tracks = in_parallel(read, len(dataset.chroms))
     if not any(t.cuts[-1] for t in tracks):
@@ -289,6 +291,8 @@ def call_accessible_elements(
     alpha: float = 0.05,
     min_width_bp: Optional[int] = None,
     max_width_bp: Optional[int] = None,
+    *,
+    out_narrowpeak: Optional[str | os.PathLike] = None,
 ) -> pd.DataFrame:
     """Call accessible chromatin elements from a single sample.
 
@@ -303,7 +307,11 @@ def call_accessible_elements(
             df = df[df["width_bp"] >= int(min_width_bp)]
         if max_width_bp is not None:
             df = df[df["width_bp"] <= int(max_width_bp)]
-        return df.reset_index(drop=True)
+        res = df.reset_index(drop=True)
+        if out_narrowpeak is not None:
+            from .export import export_narrowpeak
+            export_narrowpeak(res, out_narrowpeak, chrom_order=dataset.chroms)
+        return res
 
     X_in = dataset.X_leaf
     n_cells, n_leaves = X_in.shape
@@ -494,4 +502,8 @@ def call_accessible_elements(
     qvals[ord_p] = q_s
     df["qvalue"] = qvals
     df["significant"] = df["qvalue"] <= alpha
-    return df.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)
+    res = df.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)
+    if out_narrowpeak is not None:
+        from .export import export_narrowpeak
+        export_narrowpeak(res, out_narrowpeak, chrom_order=dataset.chroms)
+    return res

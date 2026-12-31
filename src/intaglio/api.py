@@ -12,6 +12,16 @@ from .aligner import from_fastqs as _from_fastqs
 from .differential import differential_accessibility
 from .elements import call_accessible_elements
 from .embedding import IntaglioEmbedding, fit_embedding
+from .export import (
+    export_footprint_beds,
+    export_links_bedpe,
+    export_links_cicero,
+    export_links_interact,
+    export_narrowpeak,
+    export_tn5_tracks,
+    to_anndata,
+    to_mudata,
+)
 from .footprinting import (
     build_leaf_motif_matrices,
     compute_motif_deviations,
@@ -24,6 +34,7 @@ from .fragments import (
     from_anndata,
     from_pbx,
     from_bam,
+    from_cram,
     from_tile_matrix,
     ingest_fragments,
     ingest_samples,
@@ -31,6 +42,7 @@ from .fragments import (
 from .gene_activity import GeneActivityMatrix
 from .io import MotifPWM, load_chrom_sizes, load_tss_table, parse_meme_motifs
 from .linking import link_enhancers_to_genes, to_nomos_prior
+from .qc import compute_cell_qc
 from .tn5_bias import Tn5BiasModel, fit_tn5_bias_model
 
 
@@ -54,6 +66,8 @@ class Intaglio:
         store_dir: Optional[str | Path] = None,
         leaf_bp: Optional[int] = None,
         min_leaf_count: int = 2,
+        tss_df: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
     ) -> ChromatinDataset:
         """Stream raw fragments.tsv.gz into a ChromatinDataset (accepts chrom_sizes dict or file path)."""
         cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
@@ -67,6 +81,8 @@ class Intaglio:
             store_dir=store_dir,
             leaf_bp=leaf_bp,
             min_leaf_count=min_leaf_count,
+            tss_df=tss_df,
+            elements_df=elements_df,
         )
         return self.dataset
 
@@ -154,6 +170,9 @@ class Intaglio:
         tn5_shift: bool = True,
         exclude_organelle: bool = True,
         strict_barcode_qc: bool = False,
+        barcode_suffix: str = "auto",
+        tss_df: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
         threads: int = 0,
     ) -> ChromatinDataset:
         """Align raw scATAC/Multiome/bulk FASTQs directly into a ChromatinDataset with zero intermediate disk round-trip."""
@@ -176,6 +195,9 @@ class Intaglio:
             tn5_shift=tn5_shift,
             exclude_organelle=exclude_organelle,
             strict_barcode_qc=strict_barcode_qc,
+            barcode_suffix=barcode_suffix,
+            tss_df=tss_df,
+            elements_df=elements_df,
             threads=threads,
         )
         return self.dataset
@@ -189,8 +211,14 @@ class Intaglio:
         fasta_path: Optional[str | Path] = None,
         shard_dir: Optional[str | Path] = None,
         store_dir: Optional[str | Path] = None,
+        *,
+        tn5_shift: bool = False,
+        deduplicate: bool = True,
+        reference_fasta: Optional[str | Path] = None,
+        tss_df: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
     ) -> ChromatinDataset:
-        """Import a single-cell (CB tag) or deep bulk (barcode_tag=None) paired-end ATAC BAM."""
+        """Import a single-cell (CB tag) or deep bulk (barcode_tag=None) paired-end ATAC BAM or CRAM."""
         cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
         self.embedding_model = None
         self.dataset = from_bam(
@@ -201,8 +229,58 @@ class Intaglio:
             fasta_path=fasta_path,
             shard_dir=shard_dir,
             store_dir=store_dir,
+            tn5_shift=tn5_shift,
+            deduplicate=deduplicate,
+            reference_fasta=reference_fasta,
+            tss_df=tss_df,
+            elements_df=elements_df,
         )
         return self.dataset
+
+    def from_cram(
+        self,
+        cram_path: str | Path,
+        chrom_sizes: Dict[str, int] | str | Path,
+        *,
+        reference_fasta: Optional[str | Path] = None,
+        barcode_tag: Optional[str] = "CB",
+        barcodes: Optional[Sequence[str]] = None,
+        fasta_path: Optional[str | Path] = None,
+        shard_dir: Optional[str | Path] = None,
+        store_dir: Optional[str | Path] = None,
+        tn5_shift: bool = False,
+        deduplicate: bool = True,
+        tss_df: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
+    ) -> ChromatinDataset:
+        """Import a paired-end ATAC-seq CRAM file (deduplicate=True by default; pass tn5_shift=True for canonical +4/-5 shift)."""
+        cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
+        self.embedding_model = None
+        self.dataset = from_cram(
+            cram_path=cram_path,
+            chrom_sizes=cs,
+            reference_fasta=reference_fasta,
+            barcode_tag=barcode_tag,
+            barcodes=barcodes,
+            fasta_path=fasta_path,
+            shard_dir=shard_dir,
+            store_dir=store_dir,
+            tn5_shift=tn5_shift,
+            deduplicate=deduplicate,
+            tss_df=tss_df,
+            elements_df=elements_df,
+        )
+        return self.dataset
+
+    def cell_qc(
+        self,
+        tss_df: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """Compute and return standard scATAC cell QC (n_frags, mito_fraction, nucleosome_signal, tss_enrichment, frip)."""
+        if self.dataset is None:
+            raise RuntimeError("Load or ingest a dataset first.")
+        return compute_cell_qc(self.dataset, tss_df=tss_df, elements_df=elements_df)
 
     def fit_tn5_bias(self, fasta_path: Optional[str | Path] = None) -> Tn5BiasModel:
         """Fit leave-one-chromosome-out Tn5 cleavage bias model on the ingested dataset."""
@@ -310,11 +388,83 @@ class Intaglio:
         self,
         cell_mask: Optional[np.ndarray] = None,
         alpha: float = 0.05,
+        *,
+        out_narrowpeak: Optional[str | Path] = None,
     ) -> pd.DataFrame:
         """Accessible elements of one sample, each judged against the closed DNA of the same sample (``call_accessible_elements``)."""
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
-        return call_accessible_elements(self.dataset, cell_mask=cell_mask, alpha=alpha)
+        return call_accessible_elements(self.dataset, cell_mask=cell_mask, alpha=alpha, out_narrowpeak=out_narrowpeak)
+
+    def to_anndata(
+        self,
+        *,
+        gene_activity: Optional[Tuple[object, Sequence[str]]] = None,
+        motif_deviations: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
+        links_df: Optional[pd.DataFrame] = None,
+        path: Optional[str | Path] = None,
+    ):
+        """Export the ingested dataset and fitted embedding to Scanpy/SnapATAC2 AnnData."""
+        if self.dataset is None:
+            raise RuntimeError("Load or ingest a dataset first.")
+        return to_anndata(
+            self.dataset,
+            embedding=self.embedding_model,
+            gene_activity=gene_activity,
+            motif_deviations=motif_deviations,
+            elements_df=elements_df,
+            links_df=links_df,
+            path=path,
+        )
+
+    def to_mudata(
+        self,
+        *,
+        rna_adata: Optional[object] = None,
+        gene_activity: Optional[Tuple[object, Sequence[str]]] = None,
+        motif_deviations: Optional[pd.DataFrame] = None,
+        elements_df: Optional[pd.DataFrame] = None,
+        links_df: Optional[pd.DataFrame] = None,
+        path: Optional[str | Path] = None,
+    ):
+        """Export the ingested dataset (+ optional RNA/gene_activity/motifs) to Muon MuData."""
+        if self.dataset is None:
+            raise RuntimeError("Load or ingest a dataset first.")
+        return to_mudata(
+            self.dataset,
+            rna_adata=rna_adata,
+            embedding=self.embedding_model,
+            gene_activity=gene_activity,
+            motif_deviations=motif_deviations,
+            elements_df=elements_df,
+            links_df=links_df,
+            path=path,
+        )
+
+    def export_tn5_tracks(
+        self,
+        out_prefix: str | Path,
+        *,
+        chroms: Optional[Sequence[str]] = None,
+        cell_mask: Optional[np.ndarray] = None,
+        bin_bp: int = 1,
+        write_bigwig: bool = True,
+        sites_df: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, str]:
+        """Export Tn5-bias-corrected, uncorrected, and expected tracks as bedGraph & bigWig."""
+        if self.dataset is None or self.tn5_model is None:
+            raise RuntimeError("Requires ingest(..., fasta_path=...) and fit_tn5_bias() first.")
+        return export_tn5_tracks(
+            self.dataset,
+            self.tn5_model,
+            out_prefix=out_prefix,
+            chroms=chroms,
+            cell_mask=cell_mask,
+            bin_bp=bin_bp,
+            write_bigwig=write_bigwig,
+            sites_df=sites_df,
+        )
 
     def gene_activity(
         self,

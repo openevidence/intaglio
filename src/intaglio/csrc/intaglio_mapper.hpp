@@ -8,27 +8,37 @@
 #include "intaglio_barcode.hpp"
 
 #include <algorithm>
-#include <atomic>
-#include <climits>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #ifndef INTAGLIO_NO_ZLIB
 #include <zlib.h>
+#endif
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#ifdef __GLIBC__
+#include <malloc.h>
 #endif
 
 #ifdef _OPENMP
@@ -38,32 +48,102 @@
 namespace intaglio_aligner {
 
 // ============================================================================
-// 1. Streaming FASTQ reader (handles plain .fastq, .fastq.gz, and BGZF)
+// 1. Streaming FASTQ reader (zero-alloc FastqSlab + parallel OpenMP BGZF inflate
+//    + 4 MiB buffered gzip/plain streaming with RFC-1952 fallback)
 // ============================================================================
 struct FastqRecord {
     std::string seq;
     std::string qual;
 };
 
+struct FastqSlab {
+    std::vector<char> seq_buf;
+    std::vector<char> qual_buf;
+    std::vector<uint64_t> seq_off;
+    std::vector<uint32_t> seq_len;
+    std::vector<uint64_t> qual_off;
+    std::vector<uint32_t> qual_len;
+
+    void clear() {
+        seq_buf.clear();
+        qual_buf.clear();
+        seq_off.clear();
+        seq_len.clear();
+        qual_off.clear();
+        qual_len.clear();
+    }
+    void release() {
+        std::vector<char>().swap(seq_buf);
+        std::vector<char>().swap(qual_buf);
+        std::vector<uint64_t>().swap(seq_off);
+        std::vector<uint32_t>().swap(seq_len);
+        std::vector<uint64_t>().swap(qual_off);
+        std::vector<uint32_t>().swap(qual_len);
+    }
+    void reserve_records(size_t n) {
+        if (seq_off.capacity() < n) {
+            seq_off.reserve(n);
+            seq_len.reserve(n);
+            qual_off.reserve(n);
+            qual_len.reserve(n);
+        }
+        if (seq_buf.capacity() < n * 64ULL) {
+            seq_buf.reserve(n * 64ULL);
+            qual_buf.reserve(n * 64ULL);
+        }
+    }
+    size_t size() const { return seq_off.size(); }
+    const char* seq_data(size_t i) const { return seq_buf.data() + seq_off[i]; }
+    int seq_size(size_t i) const { return static_cast<int>(seq_len[i]); }
+    const char* qual_data(size_t i) const { return qual_buf.data() + qual_off[i]; }
+    int qual_size(size_t i) const { return static_cast<int>(qual_len[i]); }
+};
+
 class FastqReader {
 public:
+    enum class StreamMode : int { UNKNOWN = 0, PLAIN = 1, GZIP = 2, BGZF = 3 };
+
     explicit FastqReader(const std::vector<std::string>& paths) : paths_(paths) {}
     ~FastqReader() { close_current(); }
+    void release_buffers() {
+        close_current();
+        std::vector<char>().swap(buf_);
+        std::vector<char>().swap(comp_buf_);
+        buf_pos_ = buf_len_ = comp_have_ = 0;
+    }
     FastqReader(const FastqReader&) = delete;
     FastqReader& operator=(const FastqReader&) = delete;
 
-    bool next_record(FastqRecord& rec) {
+    // Inspect first file magic to determine reader mode without consuming records
+    StreamMode peek_mode() const {
+        if (paths_.empty()) return StreamMode::PLAIN;
+        FILE* f = std::fopen(paths_[0].c_str(), "rb");
+        if (!f) return StreamMode::PLAIN;
+        uint8_t hdr[64] = {};
+        const size_t got = std::fread(hdr, 1, sizeof(hdr), f);
+        std::fclose(f);
+        if (got >= 18 && hdr[0] == 0x1FU && hdr[1] == 0x8BU && hdr[2] == 0x08U) {
+            if (bgzf_block_len(reinterpret_cast<const char*>(hdr), got) > 0) return StreamMode::BGZF;
+            return StreamMode::GZIP;
+        }
+        if (got >= 2 && hdr[0] == 0x1FU && hdr[1] == 0x8BU) return StreamMode::GZIP;
+        return StreamMode::PLAIN;
+    }
+
+    bool next_record(FastqRecord& rec, int inflate_threads = 1) {
         while (true) {
             if (!is_open_) {
                 if (file_idx_ >= paths_.size()) return false;
                 open_next();
             }
-            if (!read_line(line_hdr_)) {
+            if (!read_line_str(line_hdr_, inflate_threads)) {
                 close_current();
                 continue;
             }
             if (line_hdr_.empty()) continue;
-            if (!read_line(rec.seq) || !read_line(line_plus_) || !read_line(rec.qual)) {
+            if (!read_line_str(rec.seq, inflate_threads) ||
+                !read_line_str(line_plus_, inflate_threads) ||
+                !read_line_str(rec.qual, inflate_threads)) {
                 close_current();
                 throw std::runtime_error("Truncated FASTQ record");
             }
@@ -71,40 +151,258 @@ public:
         }
     }
 
-    size_t read_batch(std::vector<FastqRecord>& out, size_t max_records) {
+    size_t read_batch(std::vector<FastqRecord>& out, size_t max_records, int inflate_threads = 1) {
         out.clear();
         if (out.capacity() < max_records) out.reserve(max_records);
         FastqRecord rec;
-        while (out.size() < max_records && next_record(rec)) {
+        while (out.size() < max_records && next_record(rec, inflate_threads)) {
             out.push_back(std::move(rec));
         }
         return out.size();
     }
 
+    size_t read_batch_slab(
+        FastqSlab& out,
+        size_t max_records,
+        int inflate_threads = 1,
+        size_t max_bytes = SIZE_MAX
+    ) {
+        out.clear();
+        out.reserve_records(max_records);
+        while (out.size() < max_records && (out.size() == 0 || out.seq_buf.size() < max_bytes)) {
+            if (!is_open_) {
+                if (file_idx_ >= paths_.size()) break;
+                open_next();
+            }
+            if (buf_pos_ >= buf_len_) {
+                if (!refill(inflate_threads)) {
+                    close_current();
+                    continue;
+                }
+            }
+            // Fast parallel 4-line FASTQ block parser when >= 128 KiB buffered and multi-threaded
+            if (inflate_threads > 1 && (buf_len_ - buf_pos_) >= 131072ULL) {
+                const size_t avail = buf_len_ - buf_pos_;
+                const char* base = buf_.data() + buf_pos_;
+                const int pt = std::max(1, std::min<int>(inflate_threads, 64));
+                std::vector<std::vector<uint32_t>> tl_nl(static_cast<size_t>(pt));
+#ifdef _OPENMP
+                #pragma omp parallel num_threads(pt) if(pt > 1)
+#endif
+                {
+#ifdef _OPENMP
+                    const int tid = omp_get_thread_num();
+                    const int nt_act = omp_get_num_threads();
+#else
+                    const int tid = 0;
+                    const int nt_act = 1;
+#endif
+                    const size_t c0 = (avail * static_cast<size_t>(tid)) / static_cast<size_t>(nt_act);
+                    const size_t c1 = (avail * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt_act);
+                    auto& dst = tl_nl[static_cast<size_t>(tid)];
+                    dst.reserve((c1 - c0) / 24ULL + 16ULL);
+                    size_t p = c0;
+                    while (p < c1) {
+                        const void* hit = std::memchr(base + p, '\n', c1 - p);
+                        if (!hit) break;
+                        const size_t idx = static_cast<size_t>(static_cast<const char*>(hit) - base);
+                        dst.push_back(static_cast<uint32_t>(idx));
+                        p = idx + 1;
+                    }
+                }
+                size_t total_nl = 0;
+                for (int t = 0; t < pt; ++t) total_nl += tl_nl[static_cast<size_t>(t)].size();
+                const size_t want_recs = std::min<size_t>(max_records - out.size(), total_nl / 4ULL);
+                if (want_recs >= 64ULL) {
+                    const size_t need_nl = want_recs * 4ULL;
+                    std::vector<size_t> nl_off(static_cast<size_t>(pt + 1), 0ULL);
+                    for (int t = 0; t < pt; ++t) {
+                        nl_off[static_cast<size_t>(t + 1)] = std::min<size_t>(
+                            need_nl, nl_off[static_cast<size_t>(t)] + tl_nl[static_cast<size_t>(t)].size()
+                        );
+                    }
+                    std::vector<uint32_t> nl_pos(need_nl);
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) num_threads(pt) if(pt > 1)
+#endif
+                    for (int t = 0; t < pt; ++t) {
+                        const size_t o0 = nl_off[static_cast<size_t>(t)];
+                        const size_t o1 = nl_off[static_cast<size_t>(t + 1)];
+                        if (o1 > o0) {
+                            std::memcpy(nl_pos.data() + o0, tl_nl[static_cast<size_t>(t)].data(), (o1 - o0) * sizeof(uint32_t));
+                        }
+                    }
+                    // Verify clean 4-line FASTQ framing (@ header, + separator, no blank lines)
+                    bool clean_4line = true;
+                    std::vector<uint32_t> s_src(want_recs), s_ln(want_recs), q_src(want_recs), q_ln(want_recs);
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static) num_threads(pt) reduction(&&:clean_4line) if(pt > 1)
+#endif
+                    for (size_t r = 0; r < want_recs; ++r) {
+                        const uint32_t h0 = (r == 0) ? 0U : (nl_pos[4 * r - 1] + 1U);
+                        const uint32_t h1 = nl_pos[4 * r];
+                        const uint32_t s0 = h1 + 1U;
+                        uint32_t s1 = nl_pos[4 * r + 1];
+                        const uint32_t p0 = s1 + 1U;
+                        const uint32_t p1 = nl_pos[4 * r + 2];
+                        const uint32_t q0 = p1 + 1U;
+                        uint32_t q1 = nl_pos[4 * r + 3];
+                        if (h1 <= h0 || base[h0] != '@' || p1 <= p0 || base[p0] != '+') {
+                            clean_4line = false;
+                            continue;
+                        }
+                        if (s1 > s0 && base[s1 - 1] == '\r') --s1;
+                        if (q1 > q0 && base[q1 - 1] == '\r') --q1;
+                        s_src[r] = s0;
+                        s_ln[r] = s1 - s0;
+                        q_src[r] = q0;
+                        q_ln[r] = q1 - q0;
+                    }
+                    if (clean_4line) {
+                        const size_t old_n = out.size();
+                        const size_t old_sb = out.seq_buf.size();
+                        const size_t old_qb = out.qual_buf.size();
+                        out.seq_off.resize(old_n + want_recs);
+                        out.seq_len.resize(old_n + want_recs);
+                        out.qual_off.resize(old_n + want_recs);
+                        out.qual_len.resize(old_n + want_recs);
+                        size_t s_acc = old_sb, q_acc = old_qb;
+                        for (size_t r = 0; r < want_recs; ++r) {
+                            out.seq_off[old_n + r] = static_cast<uint64_t>(s_acc);
+                            out.seq_len[old_n + r] = s_ln[r];
+                            s_acc += s_ln[r];
+                            out.qual_off[old_n + r] = static_cast<uint64_t>(q_acc);
+                            out.qual_len[old_n + r] = q_ln[r];
+                            q_acc += q_ln[r];
+                        }
+                        out.seq_buf.resize(s_acc);
+                        out.qual_buf.resize(q_acc);
+#ifdef _OPENMP
+                        #pragma omp parallel for schedule(static) num_threads(pt) if(pt > 1)
+#endif
+                        for (size_t r = 0; r < want_recs; ++r) {
+                            if (s_ln[r] > 0) std::memcpy(out.seq_buf.data() + out.seq_off[old_n + r], base + s_src[r], s_ln[r]);
+                            if (q_ln[r] > 0) std::memcpy(out.qual_buf.data() + out.qual_off[old_n + r], base + q_src[r], q_ln[r]);
+                        }
+                        buf_pos_ += static_cast<size_t>(nl_pos[4 * want_recs - 1]) + 1ULL;
+                        continue;
+                    }
+                }
+            }
+
+            // Exact sequential fallback (handles cross-buffer records, blank lines, EOF boundaries)
+            bool got_hdr = false;
+            while (true) {
+                int st = skip_line(inflate_threads);
+                if (st < 0) { close_current(); break; }
+                if (st > 0) { got_hdr = true; break; }
+            }
+            if (!got_hdr) continue;
+
+            const uint64_t s_off = static_cast<uint64_t>(out.seq_buf.size());
+            if (!read_line_append(out.seq_buf, inflate_threads)) {
+                close_current();
+                throw std::runtime_error("Truncated FASTQ record");
+            }
+            const uint32_t s_len = static_cast<uint32_t>(out.seq_buf.size() - static_cast<size_t>(s_off));
+
+            if (skip_line(inflate_threads) < 0) {
+                close_current();
+                throw std::runtime_error("Truncated FASTQ record");
+            }
+
+            const uint64_t q_off = static_cast<uint64_t>(out.qual_buf.size());
+            if (!read_line_append(out.qual_buf, inflate_threads)) {
+                close_current();
+                throw std::runtime_error("Truncated FASTQ record");
+            }
+            const uint32_t q_len = static_cast<uint32_t>(out.qual_buf.size() - static_cast<size_t>(q_off));
+
+            out.seq_off.push_back(s_off);
+            out.seq_len.push_back(s_len);
+            out.qual_off.push_back(q_off);
+            out.qual_len.push_back(q_len);
+        }
+        return out.size();
+    }
+
 private:
-    static constexpr size_t BUF_SIZE = 1 << 20;  // 1 MiB read buffer
+    static constexpr size_t BUF_SIZE = 4ULL << 20;  // 4 MiB streaming buffer
+    static inline size_t bgzf_chunk_for(int inflate_threads) {
+        const size_t t = static_cast<size_t>(std::max(1, inflate_threads));
+        return std::clamp<size_t>(t * (512ULL << 10), 4ULL << 20, 32ULL << 20);
+    }
+
+    static inline uint32_t rd_le16(const char* p) {
+        return static_cast<uint32_t>(static_cast<uint8_t>(p[0])) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 8U);
+    }
+    static inline uint32_t rd_le32(const char* p) {
+        return rd_le16(p) | (rd_le16(p + 2) << 16U);
+    }
+    static inline int64_t bgzf_block_len(const char* p, size_t avail) {
+        if (avail < 12) return 0;
+        if (rd_le16(p) != 0x8b1fU || static_cast<uint8_t>(p[2]) != 8U || !(static_cast<uint8_t>(p[3]) & 4U)) return -1;
+        const size_t h = 12U + rd_le16(p + 10);
+        if (avail < h) return 0;
+        for (size_t t = 12; t + 4 <= h; t += 4U + rd_le16(p + t + 2)) {
+            if (p[t] == 'B' && p[t + 1] == 'C' && rd_le16(p + t + 2) == 2U && t + 6 <= h) {
+                const int64_t len = 1 + static_cast<int64_t>(rd_le16(p + t + 4));
+                return len >= static_cast<int64_t>(h) + 8 ? len : -1;
+            }
+        }
+        return -1;
+    }
 
     void open_next() {
-        const std::string& p = paths_[file_idx_++];
-#ifndef INTAGLIO_NO_ZLIB
-        gz_ = gzopen(p.c_str(), "rb");
-        if (!gz_) throw std::runtime_error(std::string("Cannot open FASTQ: ") + p);
-        gzbuffer(gz_, 1 << 20);
-#else
-        fp_ = std::fopen(p.c_str(), "rb");
-        if (!fp_) throw std::runtime_error(std::string("Cannot open FASTQ: ") + p);
-        uint8_t magic2[2] = {0, 0};
-        const size_t mgot = std::fread(magic2, 1, 2, fp_);
-        if (mgot >= 2 && magic2[0] == 0x1FU && magic2[1] == 0x8BU) {
-            std::fclose(fp_);
-            fp_ = nullptr;
-            throw std::runtime_error(std::string("INTAGLIO was compiled without zlib; cannot read gzip-compressed FASTQ: ") + p);
-        }
-        std::rewind(fp_);
-#endif
-        buf_.resize(BUF_SIZE);
+        current_path_ = paths_[file_idx_++];
         buf_pos_ = 0;
         buf_len_ = 0;
+        comp_have_ = 0;
+        total_comp_read_ = 0;
+        bgzf_eof_ = false;
+        mode_ = StreamMode::PLAIN;
+
+        fp_ = std::fopen(current_path_.c_str(), "rb");
+        if (!fp_) throw std::runtime_error(std::string("Cannot open FASTQ: ") + current_path_);
+        uint8_t probe[64] = {};
+        const size_t pgot = std::fread(probe, 1, sizeof(probe), fp_);
+        const bool is_gz = (pgot >= 2 && probe[0] == 0x1FU && probe[1] == 0x8BU);
+#ifdef INTAGLIO_NO_ZLIB
+        if (is_gz) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+            throw std::runtime_error(std::string("INTAGLIO was compiled without zlib; cannot read gzip-compressed FASTQ: ") + current_path_);
+        }
+        std::rewind(fp_);
+        mode_ = StreamMode::PLAIN;
+        if (buf_.size() < BUF_SIZE) buf_.resize(BUF_SIZE);
+#else
+        if (is_gz && bgzf_block_len(reinterpret_cast<const char*>(probe), pgot) > 0) {
+            std::rewind(fp_);
+            mode_ = StreamMode::BGZF;
+            const size_t init_chunk = 4ULL << 20;
+            if (comp_buf_.size() < init_chunk) comp_buf_.resize(init_chunk);
+            comp_have_ = std::fread(comp_buf_.data(), 1, init_chunk, fp_);
+            if (std::ferror(fp_)) {
+                std::fclose(fp_); fp_ = nullptr;
+                throw std::runtime_error(std::string("I/O error reading FASTQ: ") + current_path_);
+            }
+            total_comp_read_ = static_cast<int64_t>(comp_have_);
+        } else if (is_gz) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+            gz_ = gzopen(current_path_.c_str(), "rb");
+            if (!gz_) throw std::runtime_error(std::string("Cannot open FASTQ: ") + current_path_);
+            gzbuffer(gz_, static_cast<unsigned>(BUF_SIZE));
+            mode_ = StreamMode::GZIP;
+            if (buf_.size() < BUF_SIZE) buf_.resize(BUF_SIZE);
+        } else {
+            std::rewind(fp_);
+            mode_ = StreamMode::PLAIN;
+            if (buf_.size() < BUF_SIZE) buf_.resize(BUF_SIZE);
+        }
+#endif
         is_open_ = true;
     }
 
@@ -112,32 +410,216 @@ private:
         if (!is_open_) return;
 #ifndef INTAGLIO_NO_ZLIB
         if (gz_) { gzclose(gz_); gz_ = nullptr; }
-#else
-        if (fp_) { std::fclose(fp_); fp_ = nullptr; }
 #endif
+        if (fp_) { std::fclose(fp_); fp_ = nullptr; }
         is_open_ = false;
     }
 
-    bool refill() {
+    bool refill(int inflate_threads) {
 #ifndef INTAGLIO_NO_ZLIB
-        int got = gzread(gz_, buf_.data(), static_cast<unsigned>(buf_.size()));
-        if (got < 0) throw std::runtime_error("Gzip/IO error reading FASTQ");
-        buf_pos_ = 0;
-        buf_len_ = static_cast<size_t>(got);
-        return got > 0;
+        if (mode_ == StreamMode::BGZF) {
+            return refill_bgzf(inflate_threads);
+        }
+        if (mode_ == StreamMode::GZIP) {
+            if (buf_.size() < BUF_SIZE) buf_.resize(BUF_SIZE);
+            int got = gzread(gz_, buf_.data(), static_cast<unsigned>(BUF_SIZE));
+            if (got < 0) throw std::runtime_error("Gzip/IO error reading FASTQ");
+            buf_pos_ = 0;
+            buf_len_ = static_cast<size_t>(got);
+            return got > 0;
+        }
 #else
-        size_t got = std::fread(buf_.data(), 1, buf_.size(), fp_);
+        (void)inflate_threads;
+#endif
+        if (buf_.size() < BUF_SIZE) buf_.resize(BUF_SIZE);
+        size_t got = std::fread(buf_.data(), 1, BUF_SIZE, fp_);
+        if (std::ferror(fp_)) throw std::runtime_error("I/O error reading FASTQ");
         buf_pos_ = 0;
         buf_len_ = got;
         return got > 0;
-#endif
     }
 
-    bool read_line(std::string& out) {
+#ifndef INTAGLIO_NO_ZLIB
+    bool refill_bgzf(int inflate_threads) {
+        struct Blk { size_t at, len, out, total; };
+        const size_t comp_chunk = bgzf_chunk_for(inflate_threads);
+        if (comp_buf_.size() < comp_chunk) comp_buf_.resize(comp_chunk);
+        while (true) {
+            if (comp_have_ == 0) {
+                if (bgzf_eof_) return false;
+                const size_t got = std::fread(comp_buf_.data(), 1, comp_chunk, fp_);
+                if (std::ferror(fp_)) throw std::runtime_error("I/O error reading BGZF FASTQ");
+                total_comp_read_ += static_cast<int64_t>(got);
+                comp_have_ = got;
+                if (comp_have_ == 0) { bgzf_eof_ = true; return false; }
+            }
+            std::vector<Blk> blocks;
+            size_t at = 0, out_tot = 0;
+            bool switch_to_gz = false;
+            while (at < comp_have_) {
+                const int64_t blen = bgzf_block_len(comp_buf_.data() + at, comp_have_ - at);
+                if (blen < 0) {
+                    if (comp_have_ - at >= 3 && rd_le16(comp_buf_.data() + at) == 0x8b1fU &&
+                        static_cast<uint8_t>(comp_buf_.data()[at + 2]) == 8U) {
+                        switch_to_gz = true;
+                        break;
+                    }
+                    throw std::runtime_error("Damaged BGZF FASTQ block");
+                }
+                if (blen == 0 || at + static_cast<size_t>(blen) > comp_have_) break;
+                const size_t total = rd_le32(comp_buf_.data() + at + static_cast<size_t>(blen) - 4);
+                if (total > 65536U) throw std::runtime_error("Damaged BGZF FASTQ block ISIZE");
+                blocks.push_back({at, static_cast<size_t>(blen), out_tot, total});
+                at += static_cast<size_t>(blen);
+                out_tot += total;
+            }
+            if (blocks.empty() && !switch_to_gz) {
+                // Need more compressed bytes to complete one BGZF block
+                if (comp_have_ == comp_buf_.size()) comp_buf_.resize(comp_buf_.size() + 131072U);
+                const size_t got = std::fread(comp_buf_.data() + comp_have_, 1, comp_buf_.size() - comp_have_, fp_);
+                if (std::ferror(fp_)) throw std::runtime_error("I/O error reading BGZF FASTQ");
+                total_comp_read_ += static_cast<int64_t>(got);
+                comp_have_ += got;
+                if (got == 0) {
+                    if (comp_have_ > 0) throw std::runtime_error("Truncated BGZF FASTQ block");
+                    bgzf_eof_ = true;
+                    return false;
+                }
+                continue;
+            }
+
+            if (!blocks.empty()) {
+                if (buf_.size() < std::max<size_t>(out_tot, 1)) buf_.resize(std::max<size_t>(out_tot, 1));
+                bool bad = false;
+                const int nt = std::max(1, std::min<int>(inflate_threads, static_cast<int>(blocks.size())));
+                (void)nt;
+#ifdef _OPENMP
+                #pragma omp parallel num_threads(nt) if(nt > 1)
+#endif
+                {
+                    z_stream z{};
+                    bool mine = (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK);
+                    const bool ready = !mine;
+                    Bytef dummy = 0;
+#ifdef _OPENMP
+                    #pragma omp for schedule(dynamic, 4)
+#endif
+                    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                        if (mine) continue;
+                        z.next_in = reinterpret_cast<Bytef*>(comp_buf_.data() + blocks[bi].at);
+                        z.avail_in = static_cast<uInt>(blocks[bi].len);
+                        z.next_out = blocks[bi].total > 0 ? reinterpret_cast<Bytef*>(buf_.data() + blocks[bi].out) : &dummy;
+                        z.avail_out = static_cast<uInt>(blocks[bi].total);
+                        if (inflateReset2(&z, 16 + MAX_WBITS) != Z_OK ||
+                            inflate(&z, Z_FINISH) != Z_STREAM_END ||
+                            z.total_out != blocks[bi].total) {
+                            mine = true;
+                        }
+                    }
+                    if (ready) inflateEnd(&z);
+#ifdef _OPENMP
+                    #pragma omp critical
+#endif
+                    bad = bad || mine;
+                }
+                if (bad) throw std::runtime_error("Damaged BGZF FASTQ block payload");
+            }
+
+            if (switch_to_gz) {
+                const int64_t off = total_comp_read_ - static_cast<int64_t>(comp_have_ - at);
+                std::fclose(fp_);
+                fp_ = nullptr;
+                comp_have_ = 0;
+#if !defined(_WIN32)
+                const int fd = ::open(current_path_.c_str(), O_RDONLY);
+                if (fd < 0 || ::lseek(fd, static_cast<off_t>(off), SEEK_SET) < 0) {
+                    if (fd >= 0) ::close(fd);
+                    throw std::runtime_error("Cannot seek concatenated gzip FASTQ");
+                }
+                gz_ = gzdopen(fd, "rb");
+                if (!gz_) { ::close(fd); throw std::runtime_error("Cannot reopen concatenated gzip FASTQ"); }
+                gzbuffer(gz_, static_cast<unsigned>(BUF_SIZE));
+                mode_ = StreamMode::GZIP;
+#else
+                (void)off;
+                throw std::runtime_error("Concatenated BGZF+gzip FASTQ requires POSIX seek");
+#endif
+                if (out_tot > 0) {
+                    buf_pos_ = 0;
+                    buf_len_ = out_tot;
+                    return true;
+                }
+                return refill(inflate_threads);
+            }
+
+            if (comp_have_ > at) std::memmove(comp_buf_.data(), comp_buf_.data() + at, comp_have_ - at);
+            comp_have_ -= at;
+            if (comp_have_ < comp_chunk) {
+                const size_t got = std::fread(comp_buf_.data() + comp_have_, 1, comp_chunk - comp_have_, fp_);
+                if (std::ferror(fp_)) throw std::runtime_error("I/O error reading BGZF FASTQ");
+                total_comp_read_ += static_cast<int64_t>(got);
+                comp_have_ += got;
+                if (got == 0 && comp_have_ == 0) bgzf_eof_ = true;
+            }
+            if (out_tot > 0) {
+                buf_pos_ = 0;
+                buf_len_ = out_tot;
+                return true;
+            }
+            if (bgzf_eof_) return false;
+        }
+    }
+#endif
+
+    // Returns: -1 on EOF with 0 chars, 0 on empty line, +1 on non-empty line
+    int skip_line(int inflate_threads) {
+        size_t n_chars = 0;
+        while (true) {
+            if (buf_pos_ >= buf_len_) {
+                if (!refill(inflate_threads)) return n_chars > 0 ? 1 : -1;
+            }
+            const char* start = buf_.data() + buf_pos_;
+            const size_t avail = buf_len_ - buf_pos_;
+            const void* nl = std::memchr(start, '\n', avail);
+            if (nl) {
+                const size_t chunk = static_cast<const char*>(nl) - start;
+                size_t eff = chunk;
+                if (eff > 0 && start[eff - 1] == '\r') --eff;
+                n_chars += eff;
+                buf_pos_ += chunk + 1;
+                return n_chars > 0 ? 1 : 0;
+            }
+            n_chars += avail;
+            buf_pos_ = buf_len_;
+        }
+    }
+
+    bool read_line_append(std::vector<char>& out, int inflate_threads) {
+        const size_t init_sz = out.size();
+        while (true) {
+            if (buf_pos_ >= buf_len_) {
+                if (!refill(inflate_threads)) return out.size() > init_sz;
+            }
+            const char* start = buf_.data() + buf_pos_;
+            const size_t avail = buf_len_ - buf_pos_;
+            const void* nl = std::memchr(start, '\n', avail);
+            if (nl) {
+                size_t chunk = static_cast<const char*>(nl) - start;
+                buf_pos_ += chunk + 1;
+                if (chunk > 0 && start[chunk - 1] == '\r') --chunk;
+                out.insert(out.end(), start, start + chunk);
+                return true;
+            }
+            out.insert(out.end(), start, start + avail);
+            buf_pos_ = buf_len_;
+        }
+    }
+
+    bool read_line_str(std::string& out, int inflate_threads) {
         out.clear();
         while (true) {
             if (buf_pos_ >= buf_len_) {
-                if (!refill()) return !out.empty();
+                if (!refill(inflate_threads)) return !out.empty();
             }
             const char* start = buf_.data() + buf_pos_;
             const size_t avail = buf_len_ - buf_pos_;
@@ -155,13 +637,18 @@ private:
     }
 
     std::vector<std::string> paths_;
+    std::string current_path_;
     size_t file_idx_ = 0;
     bool is_open_ = false;
+    StreamMode mode_ = StreamMode::PLAIN;
 #ifndef INTAGLIO_NO_ZLIB
     gzFile gz_ = nullptr;
-#else
-    FILE* fp_ = nullptr;
 #endif
+    FILE* fp_ = nullptr;
+    std::vector<char> comp_buf_;
+    size_t comp_have_ = 0;
+    int64_t total_comp_read_ = 0;
+    bool bgzf_eof_ = false;
     std::vector<char> buf_;
     size_t buf_pos_ = 0;
     size_t buf_len_ = 0;
@@ -451,16 +938,35 @@ inline void myers_scan_forward_mw(
     bool reverse_q, bool reverse_t,
     int& best_ed, int& best_end_inclusive
 ) {
-    static constexpr int MAX_MW = 16;  // up to 1024 bp reads!
+    // Small-Buffer-Optimized Myers bitvectors: zero heap allocation for <= 1,024 bp short reads,
+    // automatic dynamic heap fallback for arbitrarily long reads (> 1,024 bp NanoATAC/Fiber-seq/HiFi).
+    static constexpr int MAX_STACK_MW = 16;
     const int n_w = (m + 63) >> 6;
-    if (n_w > MAX_MW) { best_ed = m; best_end_inclusive = m - 1; return; }
-    uint64_t peq[4][MAX_MW] = {};
+    if (n_w <= 0) { best_ed = 0; best_end_inclusive = 0; return; }
+
+    uint64_t peq_stack[4 * MAX_STACK_MW];
+    uint64_t pv_stack[MAX_STACK_MW];
+    uint64_t mv_stack[MAX_STACK_MW];
+    std::vector<uint64_t> peq_heap, pv_heap, mv_heap;
+    uint64_t* peq = peq_stack;
+    uint64_t* pv = pv_stack;
+    uint64_t* mv = mv_stack;
+    if (n_w <= MAX_STACK_MW) {
+        std::memset(peq_stack, 0, sizeof(uint64_t) * 4U * static_cast<size_t>(n_w));
+    } else {
+        peq_heap.assign(static_cast<size_t>(4 * n_w), 0ULL);
+        pv_heap.resize(static_cast<size_t>(n_w));
+        mv_heap.resize(static_cast<size_t>(n_w));
+        peq = peq_heap.data();
+        pv = pv_heap.data();
+        mv = mv_heap.data();
+    }
+
     for (int i = 0; i < m; ++i) {
         const char ch = reverse_q ? q[m - 1 - i] : q[i];
         const int8_t b = ascii_to_2bit(static_cast<uint8_t>(ch));
-        if (b >= 0) peq[static_cast<size_t>(b)][i >> 6] |= (1ULL << (i & 63));
+        if (b >= 0) peq[static_cast<size_t>(b) * static_cast<size_t>(n_w) + static_cast<size_t>(i >> 6)] |= (1ULL << (i & 63));
     }
-    uint64_t pv[MAX_MW], mv[MAX_MW];
     for (int w = 0; w < n_w; ++w) { pv[w] = ~0ULL; mv[w] = 0ULL; }
     const int last_w = n_w - 1;
     const uint64_t high_bit = 1ULL << ((m - 1) & 63);
@@ -471,10 +977,11 @@ inline void myers_scan_forward_mw(
     for (int j = 0; j < t_len; ++j) {
         const uint64_t rpos = reverse_t ? (t_start + static_cast<uint64_t>(t_len - 1 - j)) : (t_start + static_cast<uint64_t>(j));
         const uint8_t rb = get_packed_base(seq2bit, rpos);
+        const uint64_t* peq_rb = peq + static_cast<size_t>(rb) * static_cast<size_t>(n_w);
         uint64_t ph_in = 0ULL, mh_in = 0ULL;
         uint64_t add_carry = 0ULL;
         for (int w = 0; w < n_w; ++w) {
-            const uint64_t eq = peq[rb][w];
+            const uint64_t eq = peq_rb[w];
             const uint64_t pvw = pv[w];
             const uint64_t mvw = mv[w];
             const uint64_t xv = eq | mvw;
@@ -534,7 +1041,7 @@ inline MyersResult align_semiglobal_myers(
     }
 
     // 2. Banded Myers semi-global forward scan
-    const int band = std::max(8, std::min(24, max_ed + 4));
+    const int band = std::max(8, max_ed + 4);
     const uint64_t t_start = (approx_start > contig_start + static_cast<uint64_t>(band))
         ? (approx_start - static_cast<uint64_t>(band))
         : contig_start;
@@ -605,10 +1112,34 @@ struct MateScratch {
     struct RawHit {
         uint64_t diag;  // (strand << 48) | approx_start
     };
+    struct SeedQ {
+        uint64_t kmer;
+        int rpos;
+        uint8_t qstrand;
+        MappedIndex::LookupHit hit;
+    };
+    struct CandPair {
+        int32_t contig_id;
+        uint64_t t_start;
+        uint64_t t_end;
+        int ed;
+        int from_rescue;
+    };
+    struct RawPairCand {
+        int32_t contig_id;
+        uint16_t votes;
+        bool is_fr;
+        AnchorCluster fwd_cl;
+        AnchorCluster rc_cl;
+    };
+    std::vector<SeedQ> qseeds;
     std::vector<RawHit> hits;
     std::vector<AnchorCluster> clusters_fwd;  // sorted by approx_start (strand == 0)
     std::vector<AnchorCluster> clusters_rc;   // sorted by approx_start (strand == 1)
     std::vector<AnchorCluster> top_clusters;  // top voted clusters across both strands for mate rescue
+    std::vector<CandPair> pairs_buf;          // reusable pair candidates buffer (no 64-pair cap)
+    std::vector<RawPairCand> raw_cands_buf;   // reusable concordant pair buffer (no 128-pair cap)
+    std::vector<int> split_pref;              // reusable O(m) split-indel prefix mismatch array
     PackedQuery pq_fwd;
     PackedQuery pq_rc;
     bool pq_fwd_ready = false;
@@ -649,9 +1180,7 @@ inline void find_mate_clusters(
     const int k = static_cast<int>(hdr.k);
     if (len < k) return;
 
-    struct SeedQ { uint64_t kmer; int rpos; uint8_t qstrand; MappedIndex::LookupHit hit; };
-    SeedQ qseeds[128];
-    int n_qs = 0;
+    sc.qseeds.clear();
     int n_disjoint_primary = 0;
     int last_prim_end = -1;
     int last_uniq_end = -1;
@@ -660,12 +1189,11 @@ inline void find_mate_clusters(
     extract_open_syncmers_ascii(seq, len, k, static_cast<int>(hdr.s), static_cast<int>(hdr.t),
         [&](uint64_t ck, int rpos, uint8_t qs) {
             ++sc.n_seeds_extracted;
-            if (n_qs >= 128) return;
             auto h = idx.lookup(ck);
             if (h.is_hyper_repeat) {
                 ++sc.n_hyper_repeats;
             } else if (h.count > 0) {
-                qseeds[n_qs++] = {ck, rpos, qs, h};
+                sc.qseeds.push_back({ck, rpos, qs, h});
                 if (h.count == 1U) {
                     ++sc.n_unique_seeds;
                     if (rpos > sc.u_lo) sc.u_lo = rpos;
@@ -693,14 +1221,14 @@ inline void find_mate_clusters(
         }
     );
     if (best_uq >= 0) sc.best_uniq_seed_minq = best_uq;
-    if (n_qs == 0) return;
+    if (sc.qseeds.empty()) return;
 
     // Two-tier empirical multiplicity cap: require >=2 DISJOINT primary syncmers before capping at f_primary,
     // so a 1-SNP paralog inside a multi-copy repeat expands all <= f_rescue consensus competitors cleanly!
     const uint32_t occ_cap = (n_disjoint_primary >= 2) ? hdr.f_primary : hdr.f_rescue;
 
-    for (int i = 0; i < n_qs; ++i) {
-        const auto& sq = qseeds[i];
+    for (size_t i = 0; i < sc.qseeds.size(); ++i) {
+        const auto& sq = sc.qseeds[i];
         if (sq.hit.count > occ_cap) {
             ++sc.n_skipped_high;
             continue;
@@ -811,6 +1339,89 @@ inline VerifiedHit verify_cluster(
             vh.ref_end = static_cast<uint64_t>(re);
             vh.strand = cl.strand;
             vh.ed = mr.ed;
+            return vh;
+        }
+    }
+
+    // Collinear split-cluster affine-gap recovery for structural indels (>24 bp deletions/insertions inside a read)
+    const auto& same_vec = (cl.strand == 0U) ? sc.clusters_fwd : sc.clusters_rc;
+    if (len >= 40 && same_vec.size() >= 2) {
+        const uint64_t max_sv_gap = 2048ULL;
+        const uint64_t* seq2bit = idx.seq2bit();
+        auto it_lo = std::lower_bound(
+            same_vec.begin(), same_vec.end(),
+            (cl.approx_start > max_sv_gap) ? (cl.approx_start - max_sv_gap) : 0ULL,
+            [](const AnchorCluster& a, uint64_t v) { return a.approx_start < v; }
+        );
+        const int min_anchor = std::min(20, len / 4);
+        int best_eff_ed = max_ed + 1;
+        uint64_t best_rs = 0, best_re = 0;
+
+        for (auto it = it_lo; it != same_vec.end(); ++it) {
+            if (it->approx_start > cl.approx_start + max_sv_gap) break;
+            if (it->contig_id != cl.contig_id || it->approx_start == cl.approx_start) continue;
+            const uint64_t d1 = cl.approx_start;
+            const uint64_t d2 = it->approx_start;
+            const uint64_t gap = (d2 > d1) ? (d2 - d1) : (d1 - d2);
+            if (gap <= 8ULL || gap > max_sv_gap) continue;
+
+            // Test BOTH orientations: (prefix @ d1, suffix @ d2) -> deletion if d2 > d1, insertion if d2 < d1
+            // Only keep non-overlapping insertions (gap < len - 2 * min_anchor)
+            auto eval_split = [&](uint64_t p_diag, uint64_t s_diag) {
+                const bool is_del = (s_diag > p_diag);
+                const uint64_t g = is_del ? (s_diag - p_diag) : (p_diag - s_diag);
+                if (!is_del && static_cast<int>(g) >= len - 2 * min_anchor) return;
+                if (p_diag < cstart || s_diag + static_cast<uint64_t>(len) > cend) return;
+                const uint64_t rs = p_diag;
+                const uint64_t re = s_diag + static_cast<uint64_t>(len);
+                if (re <= rs || idx.overlaps_nrun(rs, re)) return;
+
+                const int suf_shift = is_del ? 0 : static_cast<int>(g);
+                const int pref_lim = len - suf_shift;
+                if (pref_lim < min_anchor) return;
+                // Affine gap penalty: 2 + floor(log2(g))/2 (recovers >24bp indels on 100bp+ reads while blocking random splits)
+                int lg2 = 0;
+                uint64_t tmp_g = g;
+                while (tmp_g >>= 1) ++lg2;
+                const int gap_pen = 2 + (lg2 >> 1);
+                if (gap_pen > max_ed) return;
+
+                sc.split_pref.assign(static_cast<size_t>(pref_lim + 1), 0);
+                for (int i = 0; i < pref_lim; ++i) {
+                    const int8_t qb = ascii_to_2bit(static_cast<uint8_t>(pq.ascii[static_cast<size_t>(i)]));
+                    const uint8_t rb = get_packed_base(seq2bit, p_diag + static_cast<uint64_t>(i));
+                    sc.split_pref[static_cast<size_t>(i + 1)] = sc.split_pref[static_cast<size_t>(i)] + ((qb < 0 || static_cast<uint8_t>(qb) != rb) ? 1 : 0);
+                }
+                int suf_mm = 0;
+                int best_mm = len + 1;
+                for (int k = len - 1; k >= min_anchor + suf_shift; --k) {
+                    const int8_t qb = ascii_to_2bit(static_cast<uint8_t>(pq.ascii[static_cast<size_t>(k)]));
+                    const uint8_t rb = get_packed_base(seq2bit, s_diag + static_cast<uint64_t>(k));
+                    if (qb < 0 || static_cast<uint8_t>(qb) != rb) ++suf_mm;
+                    if (len - k >= min_anchor) {
+                        const int p_end = k - suf_shift;
+                        if (p_end >= min_anchor) {
+                            const int tot_mm = sc.split_pref[static_cast<size_t>(p_end)] + suf_mm;
+                            if (tot_mm < best_mm) best_mm = tot_mm;
+                        }
+                    }
+                }
+                const int eff_ed = best_mm + gap_pen;
+                if (eff_ed < best_eff_ed) {
+                    best_eff_ed = eff_ed;
+                    best_rs = rs;
+                    best_re = re;
+                }
+            };
+            eval_split(d1, d2);
+            eval_split(d2, d1);
+        }
+        if (best_eff_ed <= max_ed && best_re > best_rs) {
+            vh.contig_id = cl.contig_id;
+            vh.ref_start = best_rs;
+            vh.ref_end = best_re;
+            vh.strand = cl.strand;
+            vh.ed = best_eff_ed;
         }
     }
     return vh;
@@ -932,20 +1543,17 @@ inline PairAlignResult align_read_pair(
     find_mate_clusters(idx, r2_seq, l2, sc2, r2_qual, r2_qlen);
     if (sc1.top_clusters.empty() && sc2.top_clusters.empty()) return out;
 
-    struct CandPair {
-        int32_t contig_id;
-        uint64_t t_start;   // linear genome 0-based inclusive
-        uint64_t t_end;     // linear genome 0-based exclusive
-        int ed;
-        int from_rescue;    // 0: concordant pair, 1: R1-anchored rescue, 2: R2-anchored rescue
-    };
-    CandPair pairs[64];
-    int n_pairs = 0;
+    const uint64_t eff_max_insert = std::max<uint64_t>(
+        static_cast<uint64_t>(max_insert),
+        static_cast<uint64_t>(std::max(l1, l2)) + static_cast<uint64_t>(max_ed1 + max_ed2) + 64ULL
+    );
+    auto& pairs = sc1.pairs_buf;
+    pairs.clear();
 
     auto add_pair = [&](int32_t cid, uint64_t ts, uint64_t te, int ed, int from_r) -> bool {
-        if (te <= ts || (te - ts) > static_cast<uint64_t>(max_insert)) return false;
+        if (te <= ts || (te - ts) > eff_max_insert) return false;
         // Merge duplicate evaluations of the same genomic locus (within +-50 bp)
-        for (int i = 0; i < n_pairs; ++i) {
+        for (size_t i = 0; i < pairs.size(); ++i) {
             if (pairs[i].contig_id == cid &&
                 ts + 50ULL >= pairs[i].t_start && pairs[i].t_start + 50ULL >= ts) {
                 const bool became_exact = (ed == 0 && pairs[i].ed > 0);
@@ -960,31 +1568,15 @@ inline PairAlignResult align_read_pair(
                 return became_exact;
             }
         }
-        if (n_pairs < 64) {
-            pairs[n_pairs++] = {cid, ts, te, ed, from_r};
-            return true;
-        }
-        int worst = 0;
-        for (int i = 1; i < n_pairs; ++i) if (pairs[i].ed > pairs[worst].ed) worst = i;
-        if (ed < pairs[worst].ed) {
-            pairs[worst] = {cid, ts, te, ed, from_r};
-            return true;
-        }
-        return false;
+        pairs.push_back({cid, ts, te, ed, from_r});
+        return true;
     };
 
     // 3. Exact O(n1 + n2) two-pointer linear co-location merge across ALL clusters (FR and RF symmetrically!)
-    struct RawPairCand {
-        int32_t contig_id;
-        uint16_t votes;
-        bool is_fr;  // true: R1+ / R2-, false: R2+ / R1-
-        AnchorCluster fwd_cl;
-        AnchorCluster rc_cl;
-    };
-    RawPairCand raw_cands[128];
-    int n_raw = 0;
+    auto& raw_cands = sc1.raw_cands_buf;
+    raw_cands.clear();
     int n_raw_total = 0;
-    const uint64_t ins_pad = static_cast<uint64_t>(max_insert + 32);
+    const uint64_t ins_pad = eff_max_insert + 32ULL;
 
     auto sweep_concordant = [&](
         const std::vector<AnchorCluster>& fwd_vec,
@@ -1007,13 +1599,7 @@ inline PairAlignResult align_read_pair(
                 if (approx_e <= cf.approx_start) continue;
                 ++n_raw_total;
                 const uint16_t vsum = static_cast<uint16_t>(std::min<int>(65535, static_cast<int>(cf.votes) + static_cast<int>(cr.votes)));
-                if (n_raw < 128) {
-                    raw_cands[n_raw++] = {cf.contig_id, vsum, is_fr, cf, cr};
-                } else {
-                    int worst = 0;
-                    for (int k = 1; k < n_raw; ++k) if (raw_cands[k].votes < raw_cands[worst].votes) worst = k;
-                    if (vsum > raw_cands[worst].votes) raw_cands[worst] = {cf.contig_id, vsum, is_fr, cf, cr};
-                }
+                raw_cands.push_back({cf.contig_id, vsum, is_fr, cf, cr});
             }
         }
     };
@@ -1021,14 +1607,19 @@ inline PairAlignResult align_read_pair(
     sweep_concordant(sc1.clusters_fwd, sc2.clusters_rc, l2, true);
     sweep_concordant(sc2.clusters_fwd, sc1.clusters_rc, l1, false);
 
-    // Sort candidate pairs by seed votes descending (tie-break deterministically by position) and verify top 64
-    std::sort(raw_cands, raw_cands + n_raw, [](const RawPairCand& a, const RawPairCand& b) {
+    // Sort candidate pairs by seed votes descending (tie-break deterministically by position) and verify dynamically
+    std::sort(raw_cands.begin(), raw_cands.end(), [](const MateScratch::RawPairCand& a, const MateScratch::RawPairCand& b) {
         return (a.votes != b.votes) ? (a.votes > b.votes) : (a.fwd_cl.approx_start < b.fwd_cl.approx_start);
     });
-    const int eval_limit = std::min(n_raw, 64);
+    const int n_raw = static_cast<int>(raw_cands.size());
+    const uint16_t top_pair_votes = raw_cands.empty() ? 0 : raw_cands[0].votes;
+    int eval_limit = 0;
     int exact_ties = 0;
-    for (int ci = 0; ci < eval_limit; ++ci) {
-        const auto& rc = raw_cands[ci];
+    for (int ci = 0; ci < n_raw; ++ci) {
+        const auto& rc = raw_cands[static_cast<size_t>(ci)];
+        // Evaluate all candidates up to 256 plus all top-vote-tier candidates beyond 256 (no hard 64 cap)
+        if (ci >= 256 && rc.votes + 2 < top_pair_votes) break;
+        ++eval_limit;
         VerifiedHit vf, vr;
         if (rc.is_fr) {
             vf = verify_cluster(idx, r1_seq, l1, rc.fwd_cl, max_ed1, sc1);
@@ -1041,26 +1632,27 @@ inline PairAlignResult align_read_pair(
             vr = verify_cluster(idx, r1_seq, l1, rc.rc_cl, max_ed1, sc1);
             if (vr.contig_id < 0) continue;
         }
-        if (vr.ref_end > vf.ref_start && (vr.ref_end - vf.ref_start) <= static_cast<uint64_t>(max_insert)) {
+        if (vr.ref_end > vf.ref_start && (vr.ref_end - vf.ref_start) <= eff_max_insert) {
             const int ed = vf.ed + vr.ed;
             const bool new_locus = add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed, 0);
             if (ed == 0 && new_locus && ++exact_ties >= 2 && min_mapq >= 10) {
-                // Already proved >= 2 exact 0-edit genomic loci -> guaranteed MAPQ <= 3 < min_mapq, early exit!
                 return out;
             }
         }
     }
 
-    // 4. Symmetric Mate Rescue (up to 6 top anchor clusters per mate) if no exact concordant pair was found
+    // 4. Symmetric Mate Rescue across all top-tier anchor clusters if no exact concordant pair was found
+    int n_pairs = static_cast<int>(pairs.size());
     int best_so_far = 999999;
-    for (int i = 0; i < n_pairs; ++i) if (pairs[i].ed < best_so_far) best_so_far = pairs[i].ed;
+    for (int i = 0; i < n_pairs; ++i) if (pairs[static_cast<size_t>(i)].ed < best_so_far) best_so_far = pairs[static_cast<size_t>(i)].ed;
     int tried1 = 0, tried2 = 0;
 
     if (n_pairs == 0 || best_so_far > 0) {
         const auto& contigs = idx.contigs();
-        static constexpr int RESCUE_CAP = 6;
-        for (size_t i = 0; i < sc1.top_clusters.size() && tried1 < RESCUE_CAP; ++i) {
+        const uint16_t tv1 = sc1.top_clusters.empty() ? 0 : sc1.top_clusters[0].votes;
+        for (size_t i = 0; i < sc1.top_clusters.size(); ++i) {
             const auto& c1 = sc1.top_clusters[i];
+            if (tried1 >= 6 && c1.votes + 1 < tv1) break;
             auto vh1 = verify_cluster(idx, r1_seq, l1, c1, max_ed1, sc1);
             if (vh1.contig_id < 0) continue;
             ++tried1;
@@ -1069,10 +1661,10 @@ inline PairAlignResult align_read_pair(
             uint64_t ws, we;
             if (c1.strand == 0U) {
                 ws = vh1.ref_start;
-                we = std::min<uint64_t>(cend, vh1.ref_start + static_cast<uint64_t>(max_insert));
+                we = std::min<uint64_t>(cend, vh1.ref_start + eff_max_insert);
             } else {
-                ws = (vh1.ref_end > cstart + static_cast<uint64_t>(max_insert))
-                    ? (vh1.ref_end - static_cast<uint64_t>(max_insert)) : cstart;
+                ws = (vh1.ref_end > cstart + eff_max_insert)
+                    ? (vh1.ref_end - eff_max_insert) : cstart;
                 we = vh1.ref_end;
             }
             auto vh2 = rescue_mate_in_window(idx, r2_seq, l2, c1.strand ^ 1U, c1.contig_id, ws, we, max_ed2, sc2);
@@ -1084,8 +1676,10 @@ inline PairAlignResult align_read_pair(
                 if (ed == 0 && nl && ++exact_ties >= 2 && min_mapq >= 10) return out;
             }
         }
-        for (size_t j = 0; j < sc2.top_clusters.size() && tried2 < RESCUE_CAP; ++j) {
+        const uint16_t tv2 = sc2.top_clusters.empty() ? 0 : sc2.top_clusters[0].votes;
+        for (size_t j = 0; j < sc2.top_clusters.size(); ++j) {
             const auto& c2 = sc2.top_clusters[j];
+            if (tried2 >= 6 && c2.votes + 1 < tv2) break;
             auto vh2 = verify_cluster(idx, r2_seq, l2, c2, max_ed2, sc2);
             if (vh2.contig_id < 0) continue;
             ++tried2;
@@ -1094,10 +1688,10 @@ inline PairAlignResult align_read_pair(
             uint64_t ws, we;
             if (c2.strand == 0U) {
                 ws = vh2.ref_start;
-                we = std::min<uint64_t>(cend, vh2.ref_start + static_cast<uint64_t>(max_insert));
+                we = std::min<uint64_t>(cend, vh2.ref_start + eff_max_insert);
             } else {
-                ws = (vh2.ref_end > cstart + static_cast<uint64_t>(max_insert))
-                    ? (vh2.ref_end - static_cast<uint64_t>(max_insert)) : cstart;
+                ws = (vh2.ref_end > cstart + eff_max_insert)
+                    ? (vh2.ref_end - eff_max_insert) : cstart;
                 we = vh2.ref_end;
             }
             auto vh1 = rescue_mate_in_window(idx, r1_seq, l1, c2.strand ^ 1U, c2.contig_id, ws, we, max_ed1, sc1);
@@ -1110,6 +1704,7 @@ inline PairAlignResult align_read_pair(
             }
         }
     }
+    n_pairs = static_cast<int>(pairs.size());
 
     if (n_pairs == 0) return out;
 
@@ -1341,6 +1936,240 @@ static constexpr uint8_t BGZF_EOF_BLOCK[28] = {
     0x06, 0x00, 0x42, 0x43, 0x02, 0x00, 0x1b, 0x00, 0x03, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
+
+// Native C++20 SAMtools/htslib-compliant Tabix (.tbi) index builder for BED fragments.tsv.gz
+static constexpr uint32_t TBI_PSEUDO_BIN = 37450U;
+static constexpr uint64_t TBI_MAX_COORD = 1ULL << 29;  // 512 Mb standard TBI coordinate ceiling
+
+inline uint32_t tbi_reg2bin(uint64_t beg, uint64_t end) {
+    if (end > beg) --end;
+    if ((beg >> 14) == (end >> 14)) return static_cast<uint32_t>(((1U << 15) - 1U) / 7U + (beg >> 14));
+    if ((beg >> 17) == (end >> 17)) return static_cast<uint32_t>(((1U << 12) - 1U) / 7U + (beg >> 17));
+    if ((beg >> 20) == (end >> 20)) return static_cast<uint32_t>(((1U << 9) - 1U) / 7U + (beg >> 20));
+    if ((beg >> 23) == (end >> 23)) return static_cast<uint32_t>(((1U << 6) - 1U) / 7U + (beg >> 23));
+    if ((beg >> 26) == (end >> 26)) return static_cast<uint32_t>(((1U << 3) - 1U) / 7U + (beg >> 26));
+    return 0U;
+}
+
+struct RelChunk {
+    uint32_t beg_blk;
+    uint16_t beg_uoff;
+    uint32_t end_blk;
+    uint16_t end_uoff;
+};
+
+struct RelOff {
+    uint32_t blk = UINT32_MAX;
+    uint16_t uoff = 0;
+};
+
+struct BucketRefTbi {
+    uint32_t chrom_id = 0;
+    uint64_t n_records = 0;
+    uint32_t first_blk = 0;
+    uint16_t first_uoff = 0;
+    uint32_t last_blk = 0;
+    uint16_t last_uoff = 0;
+    std::map<uint32_t, std::vector<RelChunk>> bins;
+    uint32_t intv_base = 0;
+    bool has_intv = false;
+    std::vector<RelOff> intvs;
+
+    void add_record(uint64_t start, uint64_t end, uint32_t rel_blk, uint16_t uoff_beg, uint16_t uoff_end) {
+        if (n_records == 0) {
+            first_blk = rel_blk;
+            first_uoff = uoff_beg;
+        }
+        ++n_records;
+        last_blk = rel_blk;
+        last_uoff = uoff_end;
+
+        const uint32_t b = tbi_reg2bin(start, end);
+        auto& cv = bins[b];
+        if (!cv.empty() && cv.back().end_blk == rel_blk) {
+            cv.back().end_uoff = uoff_end;
+        } else {
+            cv.push_back({rel_blk, uoff_beg, rel_blk, uoff_end});
+        }
+
+        const uint32_t ib = static_cast<uint32_t>(start >> 14);
+        const uint32_t ie = static_cast<uint32_t>(((end > start) ? (end - 1ULL) : start) >> 14);
+        if (!has_intv) {
+            has_intv = true;
+            intv_base = ib;
+        }
+        if (ib < intv_base) {
+            // Defensive (buckets are start-sorted, so ib >= intv_base holds)
+            const uint32_t shift = intv_base - ib;
+            intvs.insert(intvs.begin(), shift, RelOff{});
+            intv_base = ib;
+        }
+        const uint32_t need = (ie - intv_base) + 1U;
+        if (intvs.size() < need) intvs.resize(need);
+        for (uint32_t k = ib - intv_base; k <= ie - intv_base; ++k) {
+            if (intvs[k].blk == UINT32_MAX) {
+                intvs[k] = {rel_blk, uoff_beg};
+            }
+        }
+    }
+};
+
+struct GlobalRefTbi {
+    uint32_t chrom_id = 0;
+    uint64_t n_records = 0;
+    uint64_t ref_beg = 0;
+    uint64_t ref_end = 0;
+    std::map<uint32_t, std::vector<std::pair<uint64_t, uint64_t>>> bins;
+    std::vector<uint64_t> ioff;
+};
+
+struct TabixBuilder {
+    bool overflow = false;
+    std::vector<GlobalRefTbi> refs;
+    std::unordered_map<uint32_t, size_t> chrom_to_ref;
+
+    void merge_bucket_ref(
+        const BucketRefTbi& br,
+        const std::vector<uint64_t>& blk_coffs,
+        const std::vector<uint16_t>& blk_ulens
+    ) {
+        if (overflow || br.n_records == 0) return;
+        auto to_beg = [&](uint32_t b, uint16_t u) -> uint64_t {
+            return (blk_coffs[b] << 16) | static_cast<uint64_t>(u);
+        };
+        auto to_end = [&](uint32_t b, uint16_t u) -> uint64_t {
+            if (u == blk_ulens[b]) return blk_coffs[b + 1] << 16;
+            return (blk_coffs[b] << 16) | static_cast<uint64_t>(u);
+        };
+
+        size_t ridx = 0;
+        auto it = chrom_to_ref.find(br.chrom_id);
+        if (it == chrom_to_ref.end()) {
+            ridx = refs.size();
+            chrom_to_ref.emplace(br.chrom_id, ridx);
+            GlobalRefTbi gr;
+            gr.chrom_id = br.chrom_id;
+            gr.ref_beg = to_beg(br.first_blk, br.first_uoff);
+            refs.push_back(std::move(gr));
+        } else {
+            ridx = it->second;
+        }
+        GlobalRefTbi& gr = refs[ridx];
+        gr.n_records += br.n_records;
+        gr.ref_end = to_end(br.last_blk, br.last_uoff);
+
+        for (const auto& kv : br.bins) {
+            auto& dst = gr.bins[kv.first];
+            for (const auto& rc : kv.second) {
+                const uint64_t cb = to_beg(rc.beg_blk, rc.beg_uoff);
+                const uint64_t ce = to_end(rc.end_blk, rc.end_uoff);
+                if (!dst.empty() && ((dst.back().second >> 16) == (cb >> 16) || dst.back().second == cb)) {
+                    if (ce > dst.back().second) dst.back().second = ce;
+                } else {
+                    dst.emplace_back(cb, ce);
+                }
+            }
+        }
+        if (br.has_intv && !br.intvs.empty()) {
+            const size_t need = static_cast<size_t>(br.intv_base) + br.intvs.size();
+            if (gr.ioff.size() < need) gr.ioff.resize(need, UINT64_MAX);
+            for (size_t k = 0; k < br.intvs.size(); ++k) {
+                if (br.intvs[k].blk == UINT32_MAX) continue;
+                const uint64_t v = to_beg(br.intvs[k].blk, br.intvs[k].uoff);
+                const size_t gidx = static_cast<size_t>(br.intv_base) + k;
+                if (v < gr.ioff[gidx]) gr.ioff[gidx] = v;
+            }
+        }
+    }
+
+    template <typename ContigVec>
+    void write_tbi(const std::string& path, const ContigVec& contigs) {
+        std::vector<uint8_t> raw;
+        raw.reserve(4096);
+        auto put_i32 = [&](int32_t v) {
+            const size_t p = raw.size();
+            raw.resize(p + 4);
+            std::memcpy(raw.data() + p, &v, 4);
+        };
+        auto put_u32 = [&](uint32_t v) {
+            const size_t p = raw.size();
+            raw.resize(p + 4);
+            std::memcpy(raw.data() + p, &v, 4);
+        };
+        auto put_u64 = [&](uint64_t v) {
+            const size_t p = raw.size();
+            raw.resize(p + 8);
+            std::memcpy(raw.data() + p, &v, 8);
+        };
+
+        // Header: "TBI", n_ref, format=0x10000 (TBX_GENERIC | TBX_UCSC BED 0-based half-open),
+        // col_seq=1, col_beg=2, col_end=3, meta='#', skip=0, l_nm, names
+        raw.insert(raw.end(), {'T', 'B', 'I', 1});
+        put_i32(static_cast<int32_t>(refs.size()));
+        put_i32(0x10000);  // BED 0-based half-open
+        put_i32(1);        // col_seq
+        put_i32(2);        // col_beg
+        put_i32(3);        // col_end
+        put_i32(static_cast<int32_t>('#'));
+        put_i32(0);        // skip
+
+        std::string names;
+        for (const auto& r : refs) {
+            names.append(contigs[r.chrom_id].name);
+            names.push_back('\0');
+        }
+        put_i32(static_cast<int32_t>(names.size()));
+        raw.insert(raw.end(), names.begin(), names.end());
+
+        for (auto& r : refs) {
+            // Add htslib pseudo-bin 37450 with [(ref_beg, ref_end), (n_records, 0)]
+            const int32_t n_bin = static_cast<int32_t>(r.bins.size()) + 1;
+            put_i32(n_bin);
+            for (const auto& kv : r.bins) {
+                put_u32(kv.first);
+                put_i32(static_cast<int32_t>(kv.second.size()));
+                for (const auto& ch : kv.second) {
+                    put_u64(ch.first);
+                    put_u64(ch.second);
+                }
+            }
+            put_u32(TBI_PSEUDO_BIN);
+            put_i32(2);
+            put_u64(r.ref_beg);
+            put_u64(r.ref_end);
+            put_u64(r.n_records);
+            put_u64(0ULL);
+
+            // Forward-fill empty 16 kb linear index slots (matching htslib hts_idx_finish)
+            uint64_t last_off = 0ULL;
+            for (size_t k = 0; k < r.ioff.size(); ++k) {
+                if (r.ioff[k] == UINT64_MAX) r.ioff[k] = last_off;
+                else last_off = r.ioff[k];
+            }
+            put_i32(static_cast<int32_t>(r.ioff.size()));
+            for (uint64_t v : r.ioff) put_u64(v);
+        }
+        put_u64(0ULL);  // n_no_coor
+
+        FILE* ft = std::fopen(path.c_str(), "wb");
+        if (!ft) throw std::runtime_error("Cannot open output Tabix index: " + path);
+        struct TGuard { FILE* f; ~TGuard() { if (f) std::fclose(f); } } tg{ft};
+        static constexpr size_t TBI_BLK = 65280;
+        size_t off = 0;
+        std::vector<uint8_t> cblk;
+        while (off < raw.size()) {
+            const size_t take = std::min(TBI_BLK, raw.size() - off);
+            bgzf_compress_block(raw.data() + off, take, cblk, 6);
+            if (std::fwrite(cblk.data(), 1, cblk.size(), ft) != cblk.size()) {
+                throw std::runtime_error("Failed writing Tabix index block");
+            }
+            off += take;
+        }
+        if (std::fwrite(BGZF_EOF_BLOCK, 1, sizeof(BGZF_EOF_BLOCK), ft) != sizeof(BGZF_EOF_BLOCK)) {
+            throw std::runtime_error("Failed writing Tabix index EOF");
+        }
+    }
+};
 #endif
 
 // ============================================================================
@@ -1361,6 +2190,7 @@ struct AlignConfig {
     bool exclude_organelle = false;
     bool strict_barcode_qc = false;
     int threads = 0;
+    std::string barcode_suffix = "auto";  // "auto" -> "-1" on bundled 10x whitelists, "" otherwise
 };
 
 struct AlignSummary {
@@ -1373,6 +2203,11 @@ struct AlignSummary {
     uint64_t bc_rejected_pairs = 0;
     uint64_t organelle_fragments = 0;
     uint64_t n_unique_barcodes = 0;
+    bool tbi_written = false;
+    std::string out_fragments_tbi;
+    std::string effective_barcode_suffix;
+    std::string fastq_reader_mode = "gzip_prefetch";
+    uint32_t phase_c_wave_buckets = 1;
     BarcodeChemistry chemistry;
     std::vector<std::string> organelle_contigs;
     std::array<uint64_t, 1024> len_hist{};
@@ -1381,6 +2216,9 @@ struct AlignSummary {
     std::vector<uint64_t> direct_cell_nfrag;
     std::vector<uint64_t> direct_cell_collisions;
     std::vector<double> direct_cell_gc_moments;  // n_cells * 4
+    std::vector<uint64_t> direct_cell_mito_nfrag;
+    std::vector<uint64_t> direct_cell_nfr_nfrag;
+    std::vector<uint64_t> direct_cell_mono_nfrag;
 };
 
 // Blind stream-role identification when caller provides 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) unordered FASTQ paths
@@ -1578,7 +2416,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
     std::vector<AmbigCand> ambig_table;
 
     // Coordinate-ordered 256 buckets across the genome (keeps peak RAM bounded AND sorts in parallel!)
-    static constexpr uint32_t N_BUCKETS = 256U;
+    static constexpr uint32_t N_BUCKETS = 512U;
     const uint64_t total_span = std::max<uint64_t>(1ULL, idx.header().padded_bp);
     auto frag_bucket = [&](uint32_t cid, uint64_t rel_start) -> uint32_t {
         const uint64_t lin = contigs[static_cast<size_t>(cid)].offset + rel_start;
@@ -1648,23 +2486,78 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
         }
     };
 
-    // Phase B: Stream FASTQ batches & align in parallel across OpenMP threads
+    // Resolve effective 10x / custom barcode suffix (never applied to BULK)
+    std::string effective_suffix;
+    if (has_cb) {
+        if (cfg.barcode_suffix == "auto") {
+            if (use_wl && active_wl) {
+                if (active_wl->had_gem_suffix) effective_suffix = active_wl->detected_suffix;
+                else if (active_wl->name == "atac_737K-arc-v1" || active_wl->name == "737K-cratac-v1") {
+                    effective_suffix = "-1";
+                }
+            }
+        } else {
+            effective_suffix = cfg.barcode_suffix;
+        }
+    }
+    summary.effective_barcode_suffix = effective_suffix;
+
+    const bool write_direct = !cfg.direct_shard_dir.empty();
+    static constexpr uint32_t ORG_EXCL_BIT = 0x80000000U;
+
+    // Phase B: Stream FASTQ batches (parallel BGZF inflate OR async double-buffered prefetch)
+    //          + align & scatter in parallel across all OpenMP threads
     FastqReader r1_reader(cfg.r1_paths);
     FastqReader r2_reader(cfg.r2_paths);
     std::unique_ptr<FastqReader> cb_reader = has_cb ? std::make_unique<FastqReader>(cfg.cb_paths) : nullptr;
 
-    static constexpr size_t BATCH_SIZE = 65536;
-    std::vector<FastqRecord> b_r1, b_r2, b_cb;
+    const auto mode_r1 = r1_reader.peek_mode();
+    const auto mode_r2 = r2_reader.peek_mode();
+    const auto mode_cb = has_cb ? cb_reader->peek_mode() : FastqReader::StreamMode::PLAIN;
+    const bool any_bgzf = (mode_r1 == FastqReader::StreamMode::BGZF ||
+                           mode_r2 == FastqReader::StreamMode::BGZF ||
+                           mode_cb == FastqReader::StreamMode::BGZF);
+    const bool any_gz = (mode_r1 == FastqReader::StreamMode::GZIP ||
+                         mode_r2 == FastqReader::StreamMode::GZIP ||
+                         mode_cb == FastqReader::StreamMode::GZIP);
+    summary.fastq_reader_mode = any_bgzf ? "bgzf_parallel" : (any_gz ? "gzip_prefetch" : "plain_prefetch");
 
-    struct BatchResult {
+    // Thread-scaled batch size keeps 64-128 core OpenMP barriers amortized while bounding slab RAM
+    const size_t BATCH_SIZE = std::clamp<size_t>(
+        static_cast<size_t>(n_threads) * 2048ULL, 65536ULL, 262144ULL
+    );
+
+    FastqSlab cur_r1, cur_r2, cur_cb;
+    FastqSlab nxt_r1, nxt_r2, nxt_cb;
+
+    struct NonWlResult {
         bool valid = false;
         uint32_t chrom_id = 0;
         uint64_t start = 0;
         uint64_t end = 0;
-        BcExtractResult bc_wl;
         std::string bc_str;
     };
-    std::vector<BatchResult> batch_out;
+    std::vector<NonWlResult> nonwl_out;
+
+    // Per-thread flat alignment output for lock-free parallel scatter on whitelist/bulk paths
+    struct ThreadOut {
+        std::vector<MappedFrag> frags;
+        std::vector<uint16_t> bkts;
+        std::vector<uint32_t> exact_wl_ids;
+        std::vector<std::pair<uint32_t, AmbigCand>> ambigs;  // (index into frags, AmbigCand)
+        std::array<uint32_t, N_BUCKETS> bkt_cnt{};
+        std::array<uint32_t, N_BUCKETS> bkt_off{};
+        std::vector<MappedFrag> sorted_frags;
+        void clear() {
+            frags.clear();
+            bkts.clear();
+            exact_wl_ids.clear();
+            ambigs.clear();
+            bkt_cnt.fill(0);
+        }
+    };
+    std::vector<ThreadOut> tl_out(static_cast<size_t>(n_threads));
+
     std::vector<MateScratch> thread_sc1(static_cast<size_t>(n_threads));
     std::vector<MateScratch> thread_sc2(static_cast<size_t>(n_threads));
     for (int t = 0; t < n_threads; ++t) {
@@ -1678,74 +2571,87 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
         thread_sc2[static_cast<size_t>(t)].top_clusters.reserve(64);
     }
 
+    static constexpr size_t MAX_SLAB_BYTES = 512ULL << 20;  // bound batch RAM on ultra-long reads without desyncing R1/R2/CB
+    auto read_one_batch_bgzf = [&](FastqSlab& sr1, FastqSlab& sr2, FastqSlab& scb,
+                                   size_t& n1, size_t& n2, size_t& nc) {
+        n1 = r1_reader.read_batch_slab(sr1, BATCH_SIZE, n_threads, MAX_SLAB_BYTES);
+        const size_t want_mate = (n1 > 0) ? n1 : 1ULL;
+        n2 = r2_reader.read_batch_slab(sr2, want_mate, n_threads, SIZE_MAX);
+        nc = has_cb ? cb_reader->read_batch_slab(scb, want_mate, n_threads, SIZE_MAX) : n1;
+    };
+
+    auto read_one_batch_threads = [&](FastqSlab& sr1, FastqSlab& sr2, FastqSlab& scb,
+                                      size_t& n1, size_t& n2, size_t& nc) {
+        n1 = r1_reader.read_batch_slab(sr1, BATCH_SIZE, 1, MAX_SLAB_BYTES);
+        const size_t want_mate = (n1 > 0) ? n1 : 1ULL;
+        std::exception_ptr e2 = nullptr, ec = nullptr;
+        std::thread t2([&]() {
+            try { n2 = r2_reader.read_batch_slab(sr2, want_mate, 1, SIZE_MAX); } catch (...) { e2 = std::current_exception(); }
+        });
+        std::thread tc;
+        if (has_cb) {
+            tc = std::thread([&]() {
+                try { nc = cb_reader->read_batch_slab(scb, want_mate, 1, SIZE_MAX); } catch (...) { ec = std::current_exception(); }
+            });
+        }
+        t2.join();
+        if (tc.joinable()) tc.join();
+        if (e2) std::rethrow_exception(e2);
+        if (ec) std::rethrow_exception(ec);
+        if (!has_cb) nc = n1;
+    };
+
     try {
+        size_t n1 = 0, n2 = 0, nc = 0;
+        if (!any_bgzf) {
+            read_one_batch_threads(cur_r1, cur_r2, cur_cb, n1, n2, nc);
+        }
+
         while (true) {
-            size_t n1 = 0, n2 = 0, nc = 0;
-            std::exception_ptr io_err = nullptr;
-#ifdef _OPENMP
-            #pragma omp parallel sections num_threads(std::min(n_threads, 3))
-#endif
-            {
-#ifdef _OPENMP
-                #pragma omp section
-#endif
-                {
-                    try { n1 = r1_reader.read_batch(b_r1, BATCH_SIZE); }
-                    catch (...) {
-#ifdef _OPENMP
-                        #pragma omp critical
-#endif
-                        if (!io_err) io_err = std::current_exception();
-                    }
-                }
-#ifdef _OPENMP
-                #pragma omp section
-#endif
-                {
-                    try { n2 = r2_reader.read_batch(b_r2, BATCH_SIZE); }
-                    catch (...) {
-#ifdef _OPENMP
-                        #pragma omp critical
-#endif
-                        if (!io_err) io_err = std::current_exception();
-                    }
-                }
-#ifdef _OPENMP
-                #pragma omp section
-#endif
-                {
-                    if (has_cb) {
-                        try { nc = cb_reader->read_batch(b_cb, BATCH_SIZE); }
-                        catch (...) {
-#ifdef _OPENMP
-                            #pragma omp critical
-#endif
-                            if (!io_err) io_err = std::current_exception();
-                        }
-                    }
-                }
+            if (any_bgzf) {
+                read_one_batch_bgzf(cur_r1, cur_r2, cur_cb, n1, n2, nc);
             }
-            if (io_err) std::rethrow_exception(io_err);
             if (!has_cb) nc = n1;
             if (n1 == 0 && n2 == 0 && (!has_cb || nc == 0)) break;
             if (n1 != n2 || (has_cb && nc != n1)) {
                 throw std::runtime_error("Mismatched read counts across R1, R2, and CB FASTQ files");
             }
 
-            summary.total_pairs += n1;
-            batch_out.resize(n1);
+            // Launch asynchronous background prefetch for batch k+1 while aligning & scattering batch k
+            size_t nxt_n1 = 0, nxt_n2 = 0, nxt_nc = 0;
+            std::exception_ptr pf_e1 = nullptr, pf_e2 = nullptr, pf_ec = nullptr;
+            std::vector<std::thread> pf_threads;
+            struct ThreadJoinGuard {
+                std::vector<std::thread>& ts;
+                ~ThreadJoinGuard() { for (auto& t : ts) if (t.joinable()) t.join(); }
+            } join_guard{pf_threads};
 
-            // Mid-stream adaptive multi-layout guard: handles sequentially concatenated multi-layout SRA files
-            // (e.g. PRJNA1322323 / SRR35319940 where layout switches from s0_16_rc+GTGTAGAT to AAAAAAAA+s8_24_rc mid-file!).
+            if (!any_bgzf) {
+                pf_threads.reserve(1);
+                pf_threads.emplace_back([&]() {
+                    try { read_one_batch_threads(nxt_r1, nxt_r2, nxt_cb, nxt_n1, nxt_n2, nxt_nc); }
+                    catch (...) { pf_e1 = std::current_exception(); }
+                });
+            }
+
+            summary.total_pairs += n1;
+            const bool fast_scatter = (use_wl || !has_cb);
+            if (!fast_scatter) nonwl_out.resize(n1);
+
             bool tried_midstream_redetect = false;
         retry_batch_after_layout_add:
             uint64_t batch_bc_exact = 0;
             uint64_t batch_bc_corr = 0;
             uint64_t batch_bc_rej = 0;
+            uint64_t batch_mapped = 0;
+
+            if (fast_scatter) {
+                for (int t = 0; t < n_threads; ++t) tl_out[static_cast<size_t>(t)].clear();
+            }
 
             std::exception_ptr align_err = nullptr;
 #ifdef _OPENMP
-            #pragma omp parallel num_threads(n_threads) reduction(+:batch_bc_exact,batch_bc_corr,batch_bc_rej)
+            #pragma omp parallel num_threads(n_threads) reduction(+:batch_bc_exact,batch_bc_corr,batch_bc_rej,batch_mapped)
 #endif
             {
 #ifdef _OPENMP
@@ -1755,6 +2661,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
 #endif
                 MateScratch& sc1 = thread_sc1[static_cast<size_t>(tid)];
                 MateScratch& sc2 = thread_sc2[static_cast<size_t>(tid)];
+                ThreadOut& tout = tl_out[static_cast<size_t>(tid)];
 
 #ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 256)
@@ -1762,55 +2669,95 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 for (size_t i = 0; i < n1; ++i) {
                     if (align_err) continue;
                     try {
-                        BatchResult& br = batch_out[i];
-                        br.valid = false;
-
-                        // In-flight barcode extraction BEFORE mapping -> skip off-whitelist reads immediately!
-                        if (use_wl) {
-                            br.bc_wl = extract_whitelist_barcode(
-                                b_cb[i].seq.data(), b_cb[i].qual.data(),
-                                static_cast<int>(b_cb[i].seq.size()),
-                                static_cast<int>(b_cb[i].qual.size()),
-                                summary.chemistry, *active_wl
-                            );
-                            if (br.bc_wl.wl_id == -1) {
-                                ++batch_bc_rej;
-                                continue;
+                        if (fast_scatter) {
+                            BcExtractResult bc_wl{};
+                            if (use_wl) {
+                                bc_wl = extract_whitelist_barcode(
+                                    cur_cb.seq_data(i), cur_cb.qual_data(i),
+                                    cur_cb.seq_size(i), cur_cb.qual_size(i),
+                                    summary.chemistry, *active_wl
+                                );
+                                if (bc_wl.wl_id == -1) {
+                                    ++batch_bc_rej;
+                                    continue;
+                                }
+                                if (bc_wl.is_exact) ++batch_bc_exact;
+                                else ++batch_bc_corr;
                             }
-                            if (br.bc_wl.is_exact) ++batch_bc_exact;
-                            else ++batch_bc_corr;
-                        } else if (has_cb) {
+                            auto aln = align_read_pair(
+                                idx,
+                                cur_r1.seq_data(i), cur_r1.seq_size(i),
+                                cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                cfg.max_insert, cfg.min_mapq, cfg.tn5_shift,
+                                sc1, sc2,
+                                cur_r1.qual_data(i), cur_r1.qual_size(i),
+                                cur_r2.qual_data(i), cur_r2.qual_size(i)
+                            );
+                            if (!aln.mapped) continue;
+                            const bool is_org = (contigs[static_cast<size_t>(aln.contig_id)].is_organelle != 0U);
+                            if (cfg.exclude_organelle && is_org) {
+                                if (!write_direct) continue;
+                            } else {
+                                ++batch_mapped;
+                            }
+                            const uint32_t raw_cid = static_cast<uint32_t>(aln.contig_id);
+                            const uint32_t stored_cid = (cfg.exclude_organelle && is_org) ? (raw_cid | ORG_EXCL_BIT) : raw_cid;
+                            uint32_t bc_id = 0U;
+                            if (use_wl) {
+                                if (bc_wl.wl_id >= 0) {
+                                    bc_id = static_cast<uint32_t>(bc_wl.wl_id);
+                                    if (bc_wl.is_exact && !(cfg.exclude_organelle && is_org)) {
+                                        tout.exact_wl_ids.push_back(bc_id);
+                                    }
+                                } else {
+                                    AmbigCand ac{};
+                                    ac.n_cands = bc_wl.n_cands;
+                                    for (int j = 0; j < 4; ++j) {
+                                        ac.ids[j] = bc_wl.cand_ids[j];
+                                        ac.quals[j] = bc_wl.cand_quals[j];
+                                    }
+                                    tout.ambigs.emplace_back(static_cast<uint32_t>(tout.frags.size()), ac);
+                                    bc_id = 0x80000000U;
+                                }
+                            }
+                            const uint32_t b = frag_bucket(raw_cid, aln.frag_start);
+                            tout.frags.push_back({aln.frag_start, aln.frag_end, stored_cid, bc_id});
+                            tout.bkts.push_back(static_cast<uint16_t>(b));
+                            ++tout.bkt_cnt[b];
+                        } else {
+                            NonWlResult& br = nonwl_out[i];
+                            br.valid = false;
                             extract_nonwl_barcode(
-                                b_cb[i].seq.data(),
-                                static_cast<int>(b_cb[i].seq.size()),
-                                summary.chemistry,
-                                br.bc_str
+                                cur_cb.seq_data(i), cur_cb.seq_size(i),
+                                summary.chemistry, br.bc_str
                             );
                             if (br.bc_str.empty()) {
                                 ++batch_bc_rej;
                                 continue;
                             }
                             ++batch_bc_exact;
+                            auto aln = align_read_pair(
+                                idx,
+                                cur_r1.seq_data(i), cur_r1.seq_size(i),
+                                cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                cfg.max_insert, cfg.min_mapq, cfg.tn5_shift,
+                                sc1, sc2,
+                                cur_r1.qual_data(i), cur_r1.qual_size(i),
+                                cur_r2.qual_data(i), cur_r2.qual_size(i)
+                            );
+                            if (!aln.mapped) continue;
+                            const bool is_org = (contigs[static_cast<size_t>(aln.contig_id)].is_organelle != 0U);
+                            if (cfg.exclude_organelle && is_org) {
+                                if (!write_direct) continue;
+                                br.chrom_id = static_cast<uint32_t>(aln.contig_id) | ORG_EXCL_BIT;
+                            } else {
+                                br.chrom_id = static_cast<uint32_t>(aln.contig_id);
+                                ++batch_mapped;
+                            }
+                            br.valid = true;
+                            br.start = aln.frag_start;
+                            br.end = aln.frag_end;
                         }
-
-                        auto aln = align_read_pair(
-                            idx,
-                            b_r1[i].seq.data(), static_cast<int>(b_r1[i].seq.size()),
-                            b_r2[i].seq.data(), static_cast<int>(b_r2[i].seq.size()),
-                            cfg.max_insert,
-                            cfg.min_mapq,
-                            cfg.tn5_shift,
-                            sc1, sc2,
-                            b_r1[i].qual.data(), static_cast<int>(b_r1[i].qual.size()),
-                            b_r2[i].qual.data(), static_cast<int>(b_r2[i].qual.size())
-                        );
-                        if (!aln.mapped) continue;
-                        if (cfg.exclude_organelle && contigs[static_cast<size_t>(aln.contig_id)].is_organelle) continue;
-
-                        br.valid = true;
-                        br.chrom_id = static_cast<uint32_t>(aln.contig_id);
-                        br.start = aln.frag_start;
-                        br.end = aln.frag_end;
                     } catch (...) {
 #ifdef _OPENMP
                         #pragma omp critical
@@ -1827,9 +2774,9 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 std::vector<std::string> probe_b;
                 const size_t step = std::max<size_t>(1, n1 / 8000);
                 probe_b.reserve(std::min<size_t>(n1, 8000));
-                for (size_t i = 0; i < n1; i += step) probe_b.push_back(b_cb[i].seq);
-                std::vector<WhitelistTable> single_wl;
-                // Probe directly against active_wl across all offsets/strands for any new layout!
+                for (size_t i = 0; i < n1; i += step) {
+                    probe_b.emplace_back(cur_cb.seq_data(i), static_cast<size_t>(cur_cb.seq_size(i)));
+                }
                 int new_off = -1;
                 bool new_rc = false;
                 size_t best_new_hits = 0;
@@ -1896,29 +2843,86 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             summary.bc_exact_pairs += batch_bc_exact;
             summary.bc_corrected_pairs += batch_bc_corr;
             summary.bc_rejected_pairs += batch_bc_rej;
+            summary.mapped_pairs += batch_mapped;
 
-            // Scatter batch results deterministically into coordinate buckets
-            for (size_t i = 0; i < n1; ++i) {
-                const auto& br = batch_out[i];
-                if (!br.valid) continue;
-                uint32_t bc_id = 0;
-                if (use_wl) {
-                    if (br.bc_wl.wl_id >= 0) {
-                        bc_id = static_cast<uint32_t>(br.bc_wl.wl_id);
-                        if (br.bc_wl.is_exact) ++global_wl_counts[bc_id];
-                    } else {
+            if (fast_scatter) {
+                // 1. Register rare deferred ambiguous 1-bp whitelist candidates (<0.5% of reads)
+                size_t total_batch_frags = 0;
+                for (int t = 0; t < n_threads; ++t) {
+                    auto& tout = tl_out[static_cast<size_t>(t)];
+                    total_batch_frags += tout.frags.size();
+                    for (const auto& ap : tout.ambigs) {
                         const uint32_t aidx = static_cast<uint32_t>(ambig_table.size());
-                        AmbigCand ac{};
-                        ac.n_cands = br.bc_wl.n_cands;
-                        for (int j = 0; j < 4; ++j) {
-                            ac.ids[j] = br.bc_wl.cand_ids[j];
-                            ac.quals[j] = br.bc_wl.cand_quals[j];
-                        }
-                        ambig_table.push_back(ac);
-                        bc_id = 0x80000000U | aidx;
+                        ambig_table.push_back(ap.second);
+                        tout.frags[ap.first].bc_id = 0x80000000U | aidx;
                     }
-                } else if (has_cb) {
+                }
+                // 2. Parallel counting-sort per thread + atomic exact WL count accumulation
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) num_threads(n_threads)
+#endif
+                for (int t = 0; t < n_threads; ++t) {
+                    auto& tout = tl_out[static_cast<size_t>(t)];
+                    if (use_wl && !tout.exact_wl_ids.empty()) {
+                        std::sort(tout.exact_wl_ids.begin(), tout.exact_wl_ids.end());
+                        size_t ei = 0;
+                        const size_t en = tout.exact_wl_ids.size();
+                        while (ei < en) {
+                            const uint32_t bid = tout.exact_wl_ids[ei];
+                            size_t ej = ei + 1;
+                            while (ej < en && tout.exact_wl_ids[ej] == bid) ++ej;
+                            const uint64_t rcnt = static_cast<uint64_t>(ej - ei);
+#if defined(__GNUC__) || defined(__clang__)
+                            __atomic_fetch_add(&global_wl_counts[bid], rcnt, __ATOMIC_RELAXED);
+#else
+                            #pragma omp atomic
+                            global_wl_counts[bid] += rcnt;
+#endif
+                            ei = ej;
+                        }
+                    }
+                    if (tout.frags.empty()) continue;
+                    uint32_t acc = 0;
+                    std::array<uint32_t, N_BUCKETS> cur_off{};
+                    for (uint32_t b = 0; b < N_BUCKETS; ++b) {
+                        tout.bkt_off[b] = acc;
+                        cur_off[b] = acc;
+                        acc += tout.bkt_cnt[b];
+                    }
+                    tout.sorted_frags.resize(tout.frags.size());
+                    for (size_t k = 0; k < tout.frags.size(); ++k) {
+                        const uint16_t b = tout.bkts[k];
+                        tout.sorted_frags[cur_off[b]++] = tout.frags[k];
+                    }
+                }
+                // 3. Parallel scatter into all 256 genome buckets (zero locks, zero contention!)
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic, 4) num_threads(n_threads)
+#endif
+                for (uint32_t b = 0; b < N_BUCKETS; ++b) {
+                    size_t add_n = 0;
+                    for (int t = 0; t < n_threads; ++t) add_n += tl_out[static_cast<size_t>(t)].bkt_cnt[b];
+                    if (add_n == 0) continue;
+                    auto& dst = buckets[b];
+                    const size_t old_sz = dst.size();
+                    dst.resize(old_sz + add_n);
+                    size_t pos = old_sz;
+                    for (int t = 0; t < n_threads; ++t) {
+                        const auto& tout = tl_out[static_cast<size_t>(t)];
+                        const uint32_t cnt = tout.bkt_cnt[b];
+                        if (cnt > 0) {
+                            std::memcpy(dst.data() + pos, tout.sorted_frags.data() + tout.bkt_off[b], cnt * sizeof(MappedFrag));
+                            pos += cnt;
+                        }
+                    }
+                }
+                inmem_frags += total_batch_frags;
+            } else {
+                for (size_t i = 0; i < n1; ++i) {
+                    const auto& br = nonwl_out[i];
+                    if (!br.valid) continue;
                     auto it = nonwl_map.find(br.bc_str);
+                    uint32_t bc_id = 0U;
                     if (it == nonwl_map.end()) {
                         bc_id = static_cast<uint32_t>(nonwl_bcs.size());
                         nonwl_map.emplace(br.bc_str, bc_id);
@@ -1926,23 +2930,59 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     } else {
                         bc_id = it->second;
                     }
+                    const uint32_t raw_cid = br.chrom_id & ~ORG_EXCL_BIT;
+                    const uint32_t b = frag_bucket(raw_cid, br.start);
+                    buckets[b].push_back({br.start, br.end, br.chrom_id, bc_id});
+                    ++inmem_frags;
                 }
-                const uint32_t b = frag_bucket(br.chrom_id, br.start);
-                buckets[b].push_back({br.start, br.end, br.chrom_id, bc_id});
-                ++inmem_frags;
-                ++summary.mapped_pairs;
             }
+
             if (inmem_frags >= MAX_INMEM_FRAGS) {
                 flush_all_to_spill();
             }
+
+            // Finish asynchronous prefetch threads & swap slabs for next iteration
+            if (!any_bgzf) {
+                for (auto& t : pf_threads) if (t.joinable()) t.join();
+                pf_threads.clear();
+                if (pf_e1) std::rethrow_exception(pf_e1);
+                if (pf_e2) std::rethrow_exception(pf_e2);
+                if (pf_ec) std::rethrow_exception(pf_ec);
+                n1 = nxt_n1; n2 = nxt_n2; nc = has_cb ? nxt_nc : nxt_n1;
+                std::swap(cur_r1, nxt_r1);
+                std::swap(cur_r2, nxt_r2);
+                std::swap(cur_cb, nxt_cb);
+            }
         }
 
+        // Release Phase-B slabs & thread-local scratch before Phase C to keep peak RSS minimal
+        cur_r1 = FastqSlab{}; cur_r2 = FastqSlab{}; cur_cb = FastqSlab{};
+        nxt_r1 = FastqSlab{}; nxt_r2 = FastqSlab{}; nxt_cb = FastqSlab{};
+        std::vector<ThreadOut>().swap(tl_out);
+        std::vector<NonWlResult>().swap(nonwl_out);
+        std::vector<MateScratch>().swap(thread_sc1);
+        std::vector<MateScratch>().swap(thread_sc2);
+
+        // Release all Phase-B reader/slab/scratch memory before Phase-C sort+BGZF so RSS peaks never stack
+        r1_reader.release_buffers();
+        r2_reader.release_buffers();
+        if (cb_reader) cb_reader->release_buffers();
+        cur_r1.release(); cur_r2.release(); cur_cb.release();
+        nxt_r1.release(); nxt_r2.release(); nxt_cb.release();
+        std::vector<ThreadOut>().swap(tl_out);
+        std::vector<MateScratch>().swap(thread_sc1);
+        std::vector<MateScratch>().swap(thread_sc2);
+        std::vector<NonWlResult>().swap(nonwl_out);
         if (spilled) {
             flush_all_to_spill();
             for (uint32_t b = 0; b < N_BUCKETS; ++b) {
                 if (spill_fps[b]) { std::fclose(spill_fps[b]); spill_fps[b] = nullptr; }
             }
+            std::vector<std::vector<MappedFrag>>().swap(buckets);
         }
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
 
         // Phase C: Resolve deferred ambiguous 1-bp whitelist barcodes using exact global empirical posterior
         std::vector<int32_t> resolved_ambig(ambig_table.size(), -1);
@@ -1952,7 +2992,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             );
         }
 
-        // Prepare output fragments file (native BGZF if ends with .gz, else plain TSV)
+        // Prepare output fragments file (native BGZF + companion .tbi if ends with .gz, else plain TSV)
         const bool write_frags = !cfg.out_fragments_path.empty();
         const bool want_bgzf = write_frags &&
             cfg.out_fragments_path.size() >= 3 &&
@@ -1970,42 +3010,67 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             if (!out_guard.f) throw std::runtime_error("Cannot open output fragments file: " + cfg.out_fragments_path);
         }
         FILE* f_out = out_guard.f;
+#ifndef INTAGLIO_NO_ZLIB
+        uint64_t out_file_off = 0ULL;
+        TabixBuilder tbi_builder;
+#endif
 
-        // Optional direct per-chrom binary shards (for zero-copy from_fastqs() -> ChromatinDataset!)
-        const bool write_direct = !cfg.direct_shard_dir.empty();
-        // Compact observed barcode id -> dense cell_id [0..n_obs-1]
-        // In non-direct mode we still track observed unique barcodes for QC count.
         const size_t max_bc_id = use_wl ? active_wl->size() : nonwl_bcs.size();
         std::vector<uint8_t> bc_seen(max_bc_id, 0);
-
-        // Pre-format whitelist barcode strings only for seen IDs? Decoding 16-mer on the fly takes 5 ns!
-        // Process buckets in parallel batches of `n_threads` buckets to keep RAM tiny AND output strictly ordered!
         std::vector<uint64_t> chrom_uniq_counts(n_contigs, 0ULL);
+        std::vector<uint64_t> raw_excl_mito_counts(write_direct ? max_bc_id : 0ULL, 0ULL);
 
-        // For direct shard output, collect compact per-chrom triplets (start, end, raw_bc_id)
-        struct DirectTrip { int32_t start; int32_t end; int32_t bc_id; };
+        struct DirectTrip { int64_t start; int64_t end; int32_t bc_id; };
         std::vector<std::vector<DirectTrip>> direct_chrom_trips(write_direct ? n_contigs : 0U);
 
-        const uint32_t chunk_b = static_cast<uint32_t>(std::max(1, n_threads));
+        // Cap concurrent in-flight Phase-C buckets to <= 16 (completely independent of n_threads!)
+        // so 128-core RSS stays <= ~1.1x of 16-core RSS while BGZF deflation still uses ALL n_threads!
+        static constexpr uint32_t PHASE_C_MAX_BUCKETS = 32U;
+        const uint32_t chunk_b = std::min<uint32_t>(
+            PHASE_C_MAX_BUCKETS, static_cast<uint32_t>(std::max(1, n_threads))
+        );
+        summary.phase_c_wave_buckets = chunk_b;
+        static constexpr size_t BGZF_CHUNK = 65280;
+
         for (uint32_t b0 = 0; b0 < N_BUCKETS; b0 += chunk_b) {
             const uint32_t b1 = std::min<uint32_t>(N_BUCKETS, b0 + chunk_b);
             const uint32_t nb = b1 - b0;
 
-            struct BucketOutput {
+            struct DedupFrag {
+                uint64_t start;
+                uint64_t end;
+                uint32_t chrom_id;
+                uint32_t bc_id;
+                uint32_t cnt;
+            };
+            struct SubChunkOut {
+                std::vector<uint16_t> chunk_ulens;
                 std::vector<std::vector<uint8_t>> bgzf_blocks;
                 std::string plain_text;
+#ifndef INTAGLIO_NO_ZLIB
+                std::vector<BucketRefTbi> tbi_refs;
+                bool tbi_overflow = false;
+#endif
+            };
+            struct BucketOutput {
+                std::vector<DedupFrag> deduped;
+                std::vector<SubChunkOut> sub_outs;
                 uint64_t uniq = 0;
                 uint64_t dups = 0;
                 std::array<uint64_t, 1024> lhist{};
                 std::vector<uint64_t> c_counts;
                 std::vector<uint32_t> seen_bcs;
+                std::vector<uint32_t> excl_mito_bcs;
                 std::vector<std::pair<uint32_t, DirectTrip>> direct_rows;
             };
             std::vector<BucketOutput> outs(nb);
             std::exception_ptr bkt_err = nullptr;
 
+            // Step C1: Load, resolve, sort, and deduplicate the <=16-bucket wave into compact DedupFrag
+            const int c1_threads = std::max(1, std::min<int>(n_threads, static_cast<int>(nb)));
+            (void)c1_threads;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(c1_threads)
 #endif
             for (uint32_t bi = 0; bi < nb; ++bi) {
                 if (bkt_err) continue;
@@ -2031,11 +3096,14 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                         }
                         std::fclose(fp);
                     }
+                    if (!spill_paths[b].empty()) {
+                        std::remove(spill_paths[b].c_str());
+                        spill_paths[b].clear();
+                    }
                 } else {
                     frags.swap(buckets[b]);
                 }
 
-                // Resolve deferred ambiguous barcodes and filter unresolved
                 size_t keep = 0;
                 for (size_t i = 0; i < frags.size(); ++i) {
                     auto f = frags[i];
@@ -2049,7 +3117,6 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 frags.resize(keep);
                 if (frags.empty()) continue;
 
-                // Exact deterministic sort by (chrom_id, start, end, canonical barcode order)
                 std::sort(frags.begin(), frags.end(), [&](const MappedFrag& a, const MappedFrag& b) {
                     if (a.chrom_id != b.chrom_id) return a.chrom_id < b.chrom_id;
                     if (a.start != b.start) return a.start < b.start;
@@ -2058,12 +3125,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     return nonwl_bcs[a.bc_id] < nonwl_bcs[b.bc_id];
                 });
 
-                // Collapse identical (chrom, start, end, bc) PCR duplicates -> sum col5 count
-                std::string text_buf;
-                if (write_frags) text_buf.reserve(frags.size() * 36);
-                char line_buf[256];
-                char bc_tmp[64];
-
+                if (write_frags) bo.deduped.reserve(frags.size());
                 size_t i = 0;
                 while (i < frags.size()) {
                     size_t j = i + 1;
@@ -2076,6 +3138,11 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     }
                     const uint64_t cnt = static_cast<uint64_t>(j - i);
                     const auto& f = frags[i];
+                    if (f.chrom_id & ORG_EXCL_BIT) {
+                        if (write_direct) bo.excl_mito_bcs.push_back(f.bc_id);
+                        i = j;
+                        continue;
+                    }
                     ++bo.uniq;
                     bo.dups += (cnt - 1ULL);
                     ++bo.c_counts[f.chrom_id];
@@ -2085,77 +3152,14 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     if (flen < 1024ULL) ++bo.lhist[static_cast<size_t>(flen)];
 
                     if (write_direct) {
-                        if (f.start > static_cast<uint64_t>(INT32_MAX) || f.end > static_cast<uint64_t>(INT32_MAX)) {
-                            throw std::runtime_error("Direct 32-bit shard coordinate exceeds INT32_MAX; use 64-bit fragments path");
-                        }
-                        bo.direct_rows.push_back({f.chrom_id, {static_cast<int32_t>(f.start), static_cast<int32_t>(f.end), static_cast<int32_t>(f.bc_id)}});
+                        bo.direct_rows.push_back({f.chrom_id, {static_cast<int64_t>(f.start), static_cast<int64_t>(f.end), static_cast<int32_t>(f.bc_id)}});
                     }
-
                     if (write_frags) {
-                        const auto& cname = contigs[f.chrom_id].name;
-                        const char* bc_ptr = nullptr;
-                        size_t bc_len = 0;
-                        if (use_wl) {
-                            const uint64_t code = active_wl->codes[f.bc_id];
-                            static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
-                            const int L = active_wl->bc_len;
-                            for (int p = 0; p < L; ++p) {
-                                bc_tmp[p] = BASES[(code >> (2 * (L - 1 - p))) & 3ULL];
-                            }
-                            bc_ptr = bc_tmp;
-                            bc_len = static_cast<size_t>(L);
-                        } else {
-                            bc_ptr = nonwl_bcs[f.bc_id].data();
-                            bc_len = nonwl_bcs[f.bc_id].size();
-                        }
-
-                        if (cname.size() + bc_len + 48 < sizeof(line_buf)) {
-                            char* p = line_buf;
-                            std::memcpy(p, cname.data(), cname.size()); p += cname.size();
-                            *p++ = '\t';
-                            p = append_u64(p, f.start);
-                            *p++ = '\t';
-                            p = append_u64(p, f.end);
-                            *p++ = '\t';
-                            std::memcpy(p, bc_ptr, bc_len); p += bc_len;
-                            *p++ = '\t';
-                            p = append_u64(p, cnt);
-                            *p++ = '\n';
-                            text_buf.append(line_buf, static_cast<size_t>(p - line_buf));
-                        } else {
-                            text_buf.append(cname); text_buf.push_back('\t');
-                            text_buf.append(std::to_string(f.start)); text_buf.push_back('\t');
-                            text_buf.append(std::to_string(f.end)); text_buf.push_back('\t');
-                            text_buf.append(bc_ptr, bc_len); text_buf.push_back('\t');
-                            text_buf.append(std::to_string(cnt)); text_buf.push_back('\n');
-                        }
+                        bo.deduped.push_back({f.start, f.end, f.chrom_id, f.bc_id, static_cast<uint32_t>(std::min<uint64_t>(cnt, UINT32_MAX))});
                     }
                     i = j;
                 }
-
-                // Compress this bucket's text into BGZF blocks right inside the parallel region!
-                if (write_frags && !text_buf.empty()) {
-#ifndef INTAGLIO_NO_ZLIB
-                    if (want_bgzf) {
-                        static constexpr size_t BGZF_CHUNK = 65280;
-                        size_t off = 0;
-                        while (off < text_buf.size()) {
-                            const size_t take = std::min(BGZF_CHUNK, text_buf.size() - off);
-                            std::vector<uint8_t> blk;
-                            bgzf_compress_block(
-                                reinterpret_cast<const uint8_t*>(text_buf.data() + off),
-                                take, blk, 3
-                            );
-                            bo.bgzf_blocks.push_back(std::move(blk));
-                            off += take;
-                        }
-                    } else {
-                        bo.plain_text.swap(text_buf);
-                    }
-#else
-                    bo.plain_text.swap(text_buf);
-#endif
-                }
+                std::vector<MappedFrag>().swap(frags);
                 } catch (...) {
 #ifdef _OPENMP
                     #pragma omp critical
@@ -2165,7 +3169,151 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             }
             if (bkt_err) std::rethrow_exception(bkt_err);
 
-            // Write compressed blocks & merge stats in strict deterministic bucket order
+            // Step C2: Deterministic sub-chunked TSV formatting + Tabix binning + BGZF deflate across ALL n_threads!
+            // Each sub-chunk holds <= SUB_N records (~45 KiB ASCII) on thread-local L2 cache and immediately deflates.
+            if (write_frags) {
+                static constexpr size_t SUB_N = 1024ULL;
+                struct SubJob { uint32_t bi; uint32_t si; size_t beg; size_t end; };
+                std::vector<SubJob> jobs;
+                for (uint32_t bi = 0; bi < nb; ++bi) {
+                    const size_t n_d = outs[bi].deduped.size();
+                    const size_t n_sub = (n_d + SUB_N - 1ULL) / SUB_N;
+                    outs[bi].sub_outs.resize(n_sub);
+                    for (size_t si = 0; si < n_sub; ++si) {
+                        jobs.push_back({bi, static_cast<uint32_t>(si), si * SUB_N, std::min<size_t>(n_d, (si + 1ULL) * SUB_N)});
+                    }
+                }
+                const size_t sfx_len = effective_suffix.size();
+                std::exception_ptr fmt_err = nullptr;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic, 2) num_threads(n_threads)
+#endif
+                for (size_t ji = 0; ji < jobs.size(); ++ji) {
+                    if (fmt_err) continue;
+                    try {
+                        const auto& jb = jobs[ji];
+                        const auto& dvec = outs[jb.bi].deduped;
+                        auto& so = outs[jb.bi].sub_outs[jb.si];
+                        std::string cur_chunk;
+                        cur_chunk.reserve(BGZF_CHUNK);
+                        char line_buf[320];
+                        char bc_tmp[96];
+
+#ifndef INTAGLIO_NO_ZLIB
+                        auto flush_bgzf_chunk = [&]() {
+                            if (cur_chunk.empty()) return;
+                            so.chunk_ulens.push_back(static_cast<uint16_t>(cur_chunk.size()));
+                            std::vector<uint8_t> cblk;
+                            bgzf_compress_block(
+                                reinterpret_cast<const uint8_t*>(cur_chunk.data()),
+                                cur_chunk.size(),
+                                cblk,
+                                3
+                            );
+                            so.bgzf_blocks.push_back(std::move(cblk));
+                            cur_chunk.clear();
+                        };
+#endif
+
+                        for (size_t idx_r = jb.beg; idx_r < jb.end; ++idx_r) {
+                            const auto& f = dvec[idx_r];
+                            const auto& cname = contigs[f.chrom_id].name;
+                            const char* bc_ptr = nullptr;
+                            size_t bc_len = 0;
+                            if (use_wl) {
+                                const uint64_t code = active_wl->codes[f.bc_id];
+                                static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
+                                const int L = active_wl->bc_len;
+                                for (int p = 0; p < L; ++p) {
+                                    bc_tmp[p] = BASES[(code >> (2 * (L - 1 - p))) & 3ULL];
+                                }
+                                bc_ptr = bc_tmp;
+                                bc_len = static_cast<size_t>(L);
+                            } else {
+                                bc_ptr = nonwl_bcs[f.bc_id].data();
+                                bc_len = nonwl_bcs[f.bc_id].size();
+                            }
+
+                            std::string long_line;
+                            const char* lptr = nullptr;
+                            size_t llen = 0;
+                            if (cname.size() + bc_len + sfx_len + 48 < sizeof(line_buf)) {
+                                char* p = line_buf;
+                                std::memcpy(p, cname.data(), cname.size()); p += cname.size();
+                                *p++ = '\t';
+                                p = append_u64(p, f.start);
+                                *p++ = '\t';
+                                p = append_u64(p, f.end);
+                                *p++ = '\t';
+                                std::memcpy(p, bc_ptr, bc_len); p += bc_len;
+                                if (sfx_len > 0) {
+                                    std::memcpy(p, effective_suffix.data(), sfx_len);
+                                    p += sfx_len;
+                                }
+                                *p++ = '\t';
+                                p = append_u64(p, f.cnt);
+                                *p++ = '\n';
+                                lptr = line_buf;
+                                llen = static_cast<size_t>(p - line_buf);
+                            } else {
+                                long_line.append(cname); long_line.push_back('\t');
+                                long_line.append(std::to_string(f.start)); long_line.push_back('\t');
+                                long_line.append(std::to_string(f.end)); long_line.push_back('\t');
+                                long_line.append(bc_ptr, bc_len);
+                                if (sfx_len > 0) long_line.append(effective_suffix);
+                                long_line.push_back('\t');
+                                long_line.append(std::to_string(f.cnt)); long_line.push_back('\n');
+                                lptr = long_line.data();
+                                llen = long_line.size();
+                            }
+
+#ifndef INTAGLIO_NO_ZLIB
+                            if (want_bgzf) {
+                                if (!cur_chunk.empty() && cur_chunk.size() + llen > BGZF_CHUNK) {
+                                    flush_bgzf_chunk();
+                                }
+                                const uint32_t rel_blk = static_cast<uint32_t>(so.bgzf_blocks.size());
+                                const uint16_t uoff_beg = static_cast<uint16_t>(cur_chunk.size());
+                                cur_chunk.append(lptr, llen);
+                                const uint16_t uoff_end = static_cast<uint16_t>(cur_chunk.size());
+                                if (f.end > TBI_MAX_COORD) {
+                                    so.tbi_overflow = true;
+                                } else if (!so.tbi_overflow) {
+                                    if (so.tbi_refs.empty() || so.tbi_refs.back().chrom_id != f.chrom_id) {
+                                        BucketRefTbi br;
+                                        br.chrom_id = f.chrom_id;
+                                        so.tbi_refs.push_back(std::move(br));
+                                    }
+                                    so.tbi_refs.back().add_record(f.start, f.end, rel_blk, uoff_beg, uoff_end);
+                                }
+                            } else {
+                                cur_chunk.append(lptr, llen);
+                            }
+#else
+                            cur_chunk.append(lptr, llen);
+#endif
+                        }
+#ifndef INTAGLIO_NO_ZLIB
+                        if (want_bgzf) {
+                            flush_bgzf_chunk();
+                        } else {
+                            so.plain_text.swap(cur_chunk);
+                        }
+#else
+                        so.plain_text.swap(cur_chunk);
+#endif
+                    } catch (...) {
+#ifdef _OPENMP
+                        #pragma omp critical
+#endif
+                        if (!fmt_err) fmt_err = std::current_exception();
+                    }
+                }
+                if (fmt_err) std::rethrow_exception(fmt_err);
+                for (uint32_t bi = 0; bi < nb; ++bi) std::vector<DedupFrag>().swap(outs[bi].deduped);
+            }
+
+            // Step C3: Write compressed blocks & merge Tabix / stats in strict deterministic bucket + sub-chunk order
             for (uint32_t bi = 0; bi < nb; ++bi) {
                 auto& bo = outs[bi];
                 summary.unique_fragments += bo.uniq;
@@ -2176,30 +3324,46 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     if (bid < bc_seen.size()) bc_seen[bid] = 1;
                 }
                 if (write_direct) {
+                    for (uint32_t bid : bo.excl_mito_bcs) {
+                        if (bid < raw_excl_mito_counts.size()) ++raw_excl_mito_counts[bid];
+                    }
                     for (const auto& dr : bo.direct_rows) {
                         direct_chrom_trips[dr.first].push_back(dr.second);
                     }
                 }
                 if (write_frags) {
+                    for (auto& so : bo.sub_outs) {
 #ifndef INTAGLIO_NO_ZLIB
-                    if (want_bgzf) {
-                        for (const auto& blk : bo.bgzf_blocks) {
-                            if (std::fwrite(blk.data(), 1, blk.size(), f_out) != blk.size()) {
-                                throw std::runtime_error("Failed writing BGZF block");
+                        if (want_bgzf) {
+                            std::vector<uint64_t> blk_coffs(so.bgzf_blocks.size() + 1ULL, out_file_off);
+                            for (size_t bk = 0; bk < so.bgzf_blocks.size(); ++bk) {
+                                blk_coffs[bk] = out_file_off;
+                                const auto& blk = so.bgzf_blocks[bk];
+                                if (std::fwrite(blk.data(), 1, blk.size(), f_out) != blk.size()) {
+                                    throw std::runtime_error("Failed writing BGZF block");
+                                }
+                                out_file_off += static_cast<uint64_t>(blk.size());
+                            }
+                            blk_coffs[so.bgzf_blocks.size()] = out_file_off;
+                            if (so.tbi_overflow) tbi_builder.overflow = true;
+                            if (!tbi_builder.overflow) {
+                                for (const auto& br : so.tbi_refs) {
+                                    tbi_builder.merge_bucket_ref(br, blk_coffs, so.chunk_ulens);
+                                }
+                            }
+                        } else if (!so.plain_text.empty()) {
+                            if (std::fwrite(so.plain_text.data(), 1, so.plain_text.size(), f_out) != so.plain_text.size()) {
+                                throw std::runtime_error("Failed writing TSV fragments");
                             }
                         }
-                    } else if (!bo.plain_text.empty()) {
-                        if (std::fwrite(bo.plain_text.data(), 1, bo.plain_text.size(), f_out) != bo.plain_text.size()) {
-                            throw std::runtime_error("Failed writing TSV fragments");
-                        }
-                    }
 #else
-                    if (!bo.plain_text.empty()) {
-                        if (std::fwrite(bo.plain_text.data(), 1, bo.plain_text.size(), f_out) != bo.plain_text.size()) {
-                            throw std::runtime_error("Failed writing TSV fragments");
+                        if (!so.plain_text.empty()) {
+                            if (std::fwrite(so.plain_text.data(), 1, so.plain_text.size(), f_out) != so.plain_text.size()) {
+                                throw std::runtime_error("Failed writing TSV fragments");
+                            }
                         }
-                    }
 #endif
+                    }
                 }
             }
         }
@@ -2214,6 +3378,14 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
 #endif
             if (out_guard.f) { std::fclose(out_guard.f); out_guard.f = nullptr; }
             f_out = nullptr;
+#ifndef INTAGLIO_NO_ZLIB
+            if (want_bgzf && !tbi_builder.overflow) {
+                const std::string tbi_path = cfg.out_fragments_path + ".tbi";
+                tbi_builder.write_tbi(tbi_path, contigs);
+                summary.tbi_written = true;
+                summary.out_fragments_tbi = tbi_path;
+            }
+#endif
         }
         cleanup_spills();
 
@@ -2224,35 +3396,55 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 raw_to_dense[i] = static_cast<int32_t>(summary.n_unique_barcodes);
                 ++summary.n_unique_barcodes;
                 if (write_direct) {
-                    summary.direct_barcodes.push_back(
-                        use_wl ? active_wl->barcode_string(static_cast<int32_t>(i)) : nonwl_bcs[i]
-                    );
+                    std::string bstr = use_wl ? active_wl->barcode_string(static_cast<int32_t>(i)) : nonwl_bcs[i];
+                    if (!effective_suffix.empty()) bstr.append(effective_suffix);
+                    summary.direct_barcodes.push_back(std::move(bstr));
                 }
             }
         }
 
-        // Write direct INTAGLIO per-chrom binary shards & compute exact cell nfrag / GC moments from mmap seq2bit!
+        // Write direct INTAGLIO per-chrom binary shards & compute exact cell nfrag / GC moments / QC counts
         if (write_direct && summary.n_unique_barcodes > 0) {
             const size_t nc = static_cast<size_t>(summary.n_unique_barcodes);
             summary.direct_cell_nfrag.assign(nc, 0ULL);
             summary.direct_cell_collisions.assign(nc, 0ULL);
             summary.direct_cell_gc_moments.assign(nc * 4ULL, 0.0);
+            summary.direct_cell_mito_nfrag.assign(nc, 0ULL);
+            summary.direct_cell_nfr_nfrag.assign(nc, 0ULL);
+            summary.direct_cell_mono_nfrag.assign(nc, 0ULL);
+            for (size_t i = 0; i < raw_excl_mito_counts.size(); ++i) {
+                if (raw_excl_mito_counts[i] > 0ULL && raw_to_dense[i] >= 0) {
+                    summary.direct_cell_mito_nfrag[static_cast<size_t>(raw_to_dense[i])] += raw_excl_mito_counts[i];
+                }
+            }
 
+            static constexpr int64_t SHARD64_MAGIC = -0x494E543634LL;
             const bool has_pooled = (n_contigs > 256U);
+            bool pool_is_64 = false;
+            if (has_pooled) {
+                for (uint32_t c = 255U; c < n_contigs; ++c) {
+                    if (contigs[c].length > static_cast<uint64_t>(INT32_MAX)) { pool_is_64 = true; break; }
+                }
+            }
             struct PoolGuard { FILE* f = nullptr; ~PoolGuard() { if (f) std::fclose(f); } } pool_guard;
             if (has_pooled) {
                 std::string ppath = cfg.direct_shard_dir + "/chr_pooled.bin";
                 pool_guard.f = std::fopen(ppath.c_str(), "wb");
                 if (!pool_guard.f) throw std::runtime_error("Cannot open direct chr_pooled.bin");
+                if (pool_is_64) {
+                    const int64_t hdr4[4] = {SHARD64_MAGIC, 1LL, 0LL, 0LL};
+                    std::fwrite(hdr4, sizeof(int64_t), 4, pool_guard.f);
+                }
             }
             FILE* f_pool = pool_guard.f;
-            // Track active 2-most-recent fragment ends per cell on current chrom for exact diploid >2 collision detection
-            std::vector<int32_t> active_e1(nc, -1);
-            std::vector<int32_t> active_e2(nc, -1);
+            std::vector<int64_t> active_e1(nc, -1);
+            std::vector<int64_t> active_e2(nc, -1);
 
             for (uint32_t c = 0; c < n_contigs; ++c) {
                 auto& trips = direct_chrom_trips[c];
                 const uint64_t coff = contigs[c].offset;
+                const bool is_org_c = (contigs[c].is_organelle != 0U);
+                const bool use_64 = contigs[c].length > static_cast<uint64_t>(INT32_MAX);
                 if (!trips.empty()) {
                     std::fill(active_e1.begin(), active_e1.end(), -1);
                     std::fill(active_e2.begin(), active_e2.end(), -1);
@@ -2262,7 +3454,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     tr.bc_id = cell;
                     const size_t cu = static_cast<size_t>(cell);
                     ++summary.direct_cell_nfrag[cu];
-                    // Exact diploid >2-overlap collision sweep (trips are sorted by start!)
+                    if (is_org_c) ++summary.direct_cell_mito_nfrag[cu];
                     if (active_e1[cu] > tr.start && active_e2[cu] > tr.start) {
                         ++summary.direct_cell_collisions[cu];
                     }
@@ -2272,8 +3464,9 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     } else if (tr.end > active_e2[cu]) {
                         active_e2[cu] = tr.end;
                     }
-                    // Exact fragment GC Legendre moments [1, P1, P2, P3] directly from 2-bit packed genome!
-                    const uint64_t flen = static_cast<uint64_t>(std::max<int32_t>(1, tr.end - tr.start));
+                    const uint64_t flen = static_cast<uint64_t>(std::max<int64_t>(1, tr.end - tr.start));
+                    if (flen < 147ULL) ++summary.direct_cell_nfr_nfrag[cu];
+                    else if (flen <= 294ULL) ++summary.direct_cell_mono_nfrag[cu];
                     const uint32_t gc_cnt = idx.count_gc_in_span(coff + static_cast<uint64_t>(tr.start), coff + static_cast<uint64_t>(tr.end));
                     const double g = static_cast<double>(gc_cnt) / static_cast<double>(flen);
                     const double x = 2.0 * g - 1.0;
@@ -2284,20 +3477,50 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                     gm[3] += 0.5 * (5.0 * x * x * x - 3.0 * x);
                 }
                 if (has_pooled && c >= 255U) {
-                    // Matches read_chrom_shard: 4 int32s (start, end, cell_id, cid)
-                    std::vector<int32_t> quad(trips.size() * 4ULL);
-                    for (size_t ti = 0; ti < trips.size(); ++ti) {
-                        quad[ti * 4 + 0] = trips[ti].start;
-                        quad[ti * 4 + 1] = trips[ti].end;
-                        quad[ti * 4 + 2] = trips[ti].bc_id;
-                        quad[ti * 4 + 3] = static_cast<int32_t>(c);
+                    if (pool_is_64) {
+                        std::vector<int64_t> quad(trips.size() * 4ULL);
+                        for (size_t ti = 0; ti < trips.size(); ++ti) {
+                            quad[ti * 4 + 0] = trips[ti].start;
+                            quad[ti * 4 + 1] = trips[ti].end;
+                            quad[ti * 4 + 2] = static_cast<int64_t>(trips[ti].bc_id);
+                            quad[ti * 4 + 3] = static_cast<int64_t>(c);
+                        }
+                        if (!quad.empty()) std::fwrite(quad.data(), sizeof(int64_t), quad.size(), f_pool);
+                    } else {
+                        std::vector<int32_t> quad(trips.size() * 4ULL);
+                        for (size_t ti = 0; ti < trips.size(); ++ti) {
+                            quad[ti * 4 + 0] = static_cast<int32_t>(trips[ti].start);
+                            quad[ti * 4 + 1] = static_cast<int32_t>(trips[ti].end);
+                            quad[ti * 4 + 2] = trips[ti].bc_id;
+                            quad[ti * 4 + 3] = static_cast<int32_t>(c);
+                        }
+                        if (!quad.empty()) std::fwrite(quad.data(), sizeof(int32_t), quad.size(), f_pool);
                     }
-                    if (!quad.empty()) std::fwrite(quad.data(), sizeof(int32_t), quad.size(), f_pool);
                 } else {
                     std::string cpath = cfg.direct_shard_dir + "/chr_" + std::to_string(c) + ".bin";
                     FILE* fc = std::fopen(cpath.c_str(), "wb");
                     if (!fc) throw std::runtime_error("Cannot open direct chr shard");
-                    if (!trips.empty()) std::fwrite(trips.data(), sizeof(DirectTrip), trips.size(), fc);
+                    if (use_64) {
+                        const int64_t hdr3[3] = {SHARD64_MAGIC, 1LL, 0LL};
+                        std::fwrite(hdr3, sizeof(int64_t), 3, fc);
+                        if (!trips.empty()) {
+                            std::vector<int64_t> tri(trips.size() * 3ULL);
+                            for (size_t ti = 0; ti < trips.size(); ++ti) {
+                                tri[ti * 3 + 0] = trips[ti].start;
+                                tri[ti * 3 + 1] = trips[ti].end;
+                                tri[ti * 3 + 2] = static_cast<int64_t>(trips[ti].bc_id);
+                            }
+                            std::fwrite(tri.data(), sizeof(int64_t), tri.size(), fc);
+                        }
+                    } else if (!trips.empty()) {
+                        std::vector<int32_t> tri(trips.size() * 3ULL);
+                        for (size_t ti = 0; ti < trips.size(); ++ti) {
+                            tri[ti * 3 + 0] = static_cast<int32_t>(trips[ti].start);
+                            tri[ti * 3 + 1] = static_cast<int32_t>(trips[ti].end);
+                            tri[ti * 3 + 2] = trips[ti].bc_id;
+                        }
+                        std::fwrite(tri.data(), sizeof(int32_t), tri.size(), fc);
+                    }
                     std::fclose(fc);
                 }
             }

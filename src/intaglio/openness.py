@@ -113,7 +113,8 @@ class Track:
         first, last = _bins_of_cuts(fragments[:, 0], fragments[:, 1], size)
         cuts = _running_sum(np.bincount(first, minlength=size) + np.bincount(last, minlength=size))
         longest = int((fragments[:, 1] - fragments[:, 0]).max(initial=0))
-        return cls(chrom, length_bp, reach, fragments[:, 0].astype(np.int32), fragments[:, 1].astype(np.int32), longest, cuts, _touching(first, last, cuts, reach))
+        coord_dtype = np.int64 if (length_bp > np.iinfo(np.int32).max or fragments.dtype == np.int64) else np.int32
+        return cls(chrom, length_bp, reach, fragments[:, 0].astype(coord_dtype), fragments[:, 1].astype(coord_dtype), longest, cuts, _touching(first, last, cuts, reach))
 
     def cuts_between(self, low: int, high: int, shift: Tuple[int, int]) -> np.ndarray:
         """Cuts in the bases from ``low`` to ``high``, counted from ``low``; they lie ``shift`` bases after the start and after the end of a fragment."""
@@ -127,8 +128,11 @@ class Track:
         ``row`` tells for every bin which row the window around it belongs to, -1 if to none. A fragment counts once in each window.
         """
         table, lib = np.zeros((rows, CLASSES), dtype=np.int64), get_native_lib()
-        if lib is not None and hasattr(lib, "intaglio_count_lengths"):
+        if lib is not None and self.start.dtype == np.int32 and hasattr(lib, "intaglio_count_lengths"):
             lib.intaglio_count_lengths(*pointers(self.start, self.end, row, _CLASS_OF, table), self.start.size, row.size, _CLASS_OF.size - 1, CLASSES, self.reach, BIN_BP)
+            return table
+        if lib is not None and self.start.dtype == np.int64 and hasattr(lib, "intaglio_count_lengths_i64"):
+            lib.intaglio_count_lengths_i64(*pointers(self.start, self.end, row, _CLASS_OF, table), self.start.size, row.size, _CLASS_OF.size - 1, CLASSES, self.reach, BIN_BP)
             return table
         first, last = _bins_of_cuts(self.start, self.end, row.size)
         kind = _CLASS_OF[np.clip(self.end - self.start, 0, _CLASS_OF.size - 1)].astype(np.int64)
@@ -184,8 +188,9 @@ def _count_kmers(sequence: np.ndarray, weight: np.ndarray, cuts: np.ndarray) -> 
     """
     lib, size = get_native_lib(), sequence.size - K + 1
     if lib is not None and hasattr(lib, "intaglio_count_kmers"):
+        cuts_i32 = np.ascontiguousarray(cuts, dtype=np.int32)
         got, due = np.zeros(4 ** K, dtype=np.int64), np.zeros(4 ** K, dtype=np.int64)
-        lib.intaglio_count_kmers(*pointers(sequence, weight, cuts, got, due), cuts.size, size, K, BIN_BP)
+        lib.intaglio_count_kmers(*pointers(sequence, weight, cuts_i32, got, due), cuts_i32.size, size, K, BIN_BP)
         return got, due
     kmer, of_base = _kmers(sequence), np.repeat(weight, BIN_BP)[:size]
     cuts = cuts[of_base[cuts] > 0]

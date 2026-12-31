@@ -18,10 +18,15 @@ class _BuildPyWithNative(_build_py):
             src_dir = Path("src/intaglio")
             dst_dir = Path(self.build_lib) / "intaglio"
             dst_dir.mkdir(parents=True, exist_ok=True)
+            import subprocess
+            strip_exe = shutil.which("strip")
             for fname in ("libintaglio_core.so", "libintaglio_core.dylib"):
                 f = src_dir / fname
                 if f.exists():
-                    shutil.copy2(f, dst_dir / fname)
+                    dst = dst_dir / fname
+                    shutil.copy2(f, dst)
+                    if strip_exe and fname.endswith(".so"):
+                        subprocess.run([strip_exe, "--strip-unneeded", str(dst)], check=False)
 
 
 kwargs = {"cmdclass": {"build_py": _BuildPyWithNative}}

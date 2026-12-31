@@ -233,7 +233,7 @@ def _is_start_sorted(frags_mm: np.ndarray, check_chunk: int = 4_000_000) -> bool
         return True
     prev_last = int(frags_mm[0, 0])
     for pos in range(0, n_raw, check_chunk):
-        s_ch = np.asarray(frags_mm[pos : min(n_raw, pos + check_chunk), 0], dtype=np.int32)
+        s_ch = np.asarray(frags_mm[pos : min(n_raw, pos + check_chunk), 0], dtype=np.int64)
         if int(s_ch[0]) < prev_last:
             return False
         if s_ch.size > 1 and not bool(np.all(s_ch[:-1] <= s_ch[1:])):
@@ -248,8 +248,9 @@ def _iter_dedup_shard_chunks(frags_mm: np.ndarray, lib, chunk_rows: int = 4_000_
     n_raw = int(frags_mm.shape[0])
     if n_raw == 0:
         return
+    cdtype = np.int64 if frags_mm.dtype == np.int64 else np.int32
     if n_raw > chunk_rows and not _is_start_sorted(frags_mm, check_chunk=chunk_rows):
-        buf = np.array(frags_mm, dtype=np.int32, order="C", copy=True)
+        buf = np.array(frags_mm, dtype=cdtype, order="C", copy=True)
         u_view = _dedup_frags_96bit(buf, lib)
         u_copy = u_view.copy()
         del u_view, buf
@@ -262,7 +263,7 @@ def _iter_dedup_shard_chunks(frags_mm: np.ndarray, lib, chunk_rows: int = 4_000_
             s_edge = int(frags_mm[end - 1, 0])
             while end < n_raw and int(frags_mm[end, 0]) == s_edge:
                 end += 1
-        buf = np.array(frags_mm[pos:end], dtype=np.int32, order="C", copy=True)
+        buf = np.array(frags_mm[pos:end], dtype=cdtype, order="C", copy=True)
         u_view = _dedup_frags_96bit(buf, lib)
         u_copy = u_view.copy()
         del u_view, buf
@@ -281,13 +282,14 @@ def _dedup_shard_subsample_streaming(
     if n_raw == 0:
         return np.zeros((0, 3), dtype=np.int32), 0
     # Single-pass path for chromosomes <= chunk_rows or unsorted (e.g. name-sorted BAM) shards
+    cdtype = np.int64 if frags_mm.dtype == np.int64 else np.int32
     if n_raw <= chunk_rows or not _is_start_sorted(frags_mm, check_chunk=chunk_rows):
         from .footprinting import _dedup_frags_96bit
-        buf = np.array(frags_mm, dtype=np.int32, order="C", copy=True)
+        buf = np.array(frags_mm, dtype=cdtype, order="C", copy=True)
         u_view = _dedup_frags_96bit(buf, lib)
         n_uniq = int(u_view.shape[0])
         step = max(1, n_uniq // max_keep)
-        out = np.ascontiguousarray(u_view[::step], dtype=np.int32).copy()
+        out = np.ascontiguousarray(u_view[::step], dtype=cdtype).copy()
         del u_view, buf
         return out, n_uniq
     # Pass 1: count total unique rows with zero chunk retention
@@ -304,10 +306,10 @@ def _dedup_shard_subsample_streaming(
         m = int(u_ch.shape[0])
         rem = (step - (u_off % step)) % step
         if rem < m:
-            kept.append(np.ascontiguousarray(u_ch[rem::step], dtype=np.int32).copy())
+            kept.append(np.ascontiguousarray(u_ch[rem::step], dtype=cdtype).copy())
         u_off += m
-    out = np.vstack(kept) if len(kept) > 1 else (kept[0] if kept else np.zeros((0, 3), dtype=np.int32))
-    return np.ascontiguousarray(out, dtype=np.int32), n_uniq
+    out = np.vstack(kept) if len(kept) > 1 else (kept[0] if kept else np.zeros((0, 3), dtype=cdtype))
+    return np.ascontiguousarray(out, dtype=cdtype), n_uniq
 
 
 def _detect_tn5_cut_shifts(
@@ -489,25 +491,27 @@ def fit_tn5_bias_model(
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = read_chrom_sequence(fa, cname, clen)
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
+        cdtype = np.int64 if (frags_mm.dtype == np.int64 or clen > np.iinfo(np.int32).max) else np.int32
         if hasattr(lib, "intaglio_fp_edges"):
-            # Collect all unique shifted fragment endpoints on this chromosome for the 21-bp field
             if int(frags_mm.shape[0]) <= 4_000_000:
                 from .footprinting import _dedup_frags_96bit
-                u_buf = _dedup_frags_96bit(np.array(frags_mm, dtype=np.int32, order="C", copy=True), lib)
-                tL_all = np.ascontiguousarray(u_buf[:, 0] + int(shift_L), dtype=np.int32)
-                tR_all = np.ascontiguousarray(u_buf[:, 1] + int(shift_R), dtype=np.int32)
+                u_buf = _dedup_frags_96bit(np.array(frags_mm, dtype=cdtype, order="C", copy=True), lib)
+                tL_all = np.ascontiguousarray(u_buf[:, 0] + int(shift_L), dtype=cdtype)
+                tR_all = np.ascontiguousarray(u_buf[:, 1] + int(shift_R), dtype=cdtype)
                 step_k = max(1, int(u_buf.shape[0]) // max_frags_per_chrom)
-                frags = np.ascontiguousarray(u_buf[::step_k], dtype=np.int32).copy()
+                frags = np.ascontiguousarray(u_buf[::step_k], dtype=cdtype).copy()
                 del u_buf
             else:
                 l_chunks, r_chunks = [], []
                 for u_ch in _iter_dedup_shard_chunks(frags_mm, lib):
-                    l_chunks.append(np.ascontiguousarray(u_ch[:, 0] + int(shift_L), dtype=np.int32))
-                    r_chunks.append(np.ascontiguousarray(u_ch[:, 1] + int(shift_R), dtype=np.int32))
-                tL_all = np.concatenate(l_chunks) if l_chunks else np.zeros(0, dtype=np.int32)
-                tR_all = np.concatenate(r_chunks) if r_chunks else np.zeros(0, dtype=np.int32)
+                    l_chunks.append(np.ascontiguousarray(u_ch[:, 0] + int(shift_L), dtype=cdtype))
+                    r_chunks.append(np.ascontiguousarray(u_ch[:, 1] + int(shift_R), dtype=cdtype))
+                tL_all = np.concatenate(l_chunks) if l_chunks else np.zeros(0, dtype=cdtype)
+                tR_all = np.concatenate(r_chunks) if r_chunks else np.zeros(0, dtype=cdtype)
                 del l_chunks, r_chunks
                 frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
+                if frags.dtype != cdtype:
+                    frags = np.ascontiguousarray(frags, dtype=cdtype)
             with _single_thread_blas():
                 part_c = fit_chrom_chemistry(lib, seq_arr, tL_all, tR_all)
             if part_c is not None:
@@ -515,26 +519,45 @@ def fit_tn5_bias_model(
             del tL_all, tR_all
         else:
             frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
+            if frags.dtype != cdtype:
+                frags = np.ascontiguousarray(frags, dtype=cdtype)
 
         ok = np.zeros(n_kmax, dtype=np.float64)
         bk = np.zeros(n_kmax, dtype=np.float64)
         od = np.zeros(320, dtype=np.float64)
         bd = np.zeros(320, dtype=np.float64)
 
-        lib.intaglio_count_tn5_bias_chrom(
-            frags.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            ctypes.c_int64(frags.shape[0]),
-            seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.c_int64(seq_arr.size),
-            ctypes.c_int32(block_bp),
-            ctypes.c_int32(k_max),
-            ctypes.c_int32(shift_L),
-            ctypes.c_int32(shift_R),
-            ok.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            bk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            od.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            bd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        )
+        if frags.dtype == np.int64 and hasattr(lib, "intaglio_count_tn5_bias_chrom_i64"):
+            lib.intaglio_count_tn5_bias_chrom_i64(
+                frags.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.c_int64(frags.shape[0]),
+                seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(seq_arr.size),
+                ctypes.c_int32(block_bp),
+                ctypes.c_int32(k_max),
+                ctypes.c_int32(shift_L),
+                ctypes.c_int32(shift_R),
+                ok.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                od.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        else:
+            frags_i32 = np.ascontiguousarray(frags, dtype=np.int32)
+            lib.intaglio_count_tn5_bias_chrom(
+                frags_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int64(frags_i32.shape[0]),
+                seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(seq_arr.size),
+                ctypes.c_int32(block_bp),
+                ctypes.c_int32(k_max),
+                ctypes.c_int32(shift_L),
+                ctypes.c_int32(shift_R),
+                ok.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                od.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
         obs_k_chr[cname] = ok
         bg_k_chr[cname] = bk
         obs_d_chr[cname] = od.reshape(20, 16)

@@ -241,7 +241,7 @@ def test_ground_truth_accuracy_short_nfr_snps_indels_and_multimappers(tmp_path: 
         copies = 2 if i % 6 == 0 else 1
         for _ in range(copies):
             r1s.append(r1); r2s.append(r2); cbs.append(cb_seq)
-        key = (chrom, st + 4, en - 5, bc)
+        key = (chrom, st + 4, en - 5, f"{bc}-1")
         truth_unique[key] = truth_unique.get(key, 0) + copies
 
     # Add 50 true multi-mappers inside the exact 2 kb duplicated region [50200..51800] (must be filtered at min_mapq=30!)

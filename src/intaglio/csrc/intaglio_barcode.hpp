@@ -62,11 +62,15 @@ class WhitelistTable {
 public:
     std::string name;
     int bc_len = 0;
+    bool had_gem_suffix = false;
+    std::string detected_suffix;
     std::vector<uint64_t> codes;  // wl_id -> 2-bit MSB code
 
     void clear() {
         name.clear();
         bc_len = 0;
+        had_gem_suffix = false;
+        detected_suffix.clear();
         codes.clear();
         table_keys_.clear();
         table_ids_.clear();
@@ -151,6 +155,23 @@ public:
                 size_t len = end - pos;
                 while (len > 0 && (raw[pos] == ' ' || raw[pos] == '\t')) { ++pos; --len; }
                 while (len > 0 && (raw[pos + len - 1] == ' ' || raw[pos + len - 1] == '\t')) --len;
+                // Handle 10x GEM-well suffix (e.g. AAACGAAAGAAATGGG-1) in text whitelists
+                for (size_t dash = len; dash > 1; --dash) {
+                    if (raw[pos + dash - 1] == '-') {
+                        bool all_dig = (dash < len);
+                        for (size_t k = dash; k < len; ++k) {
+                            if (raw[pos + k] < '0' || raw[pos + k] > '9') { all_dig = false; break; }
+                        }
+                        if (all_dig) {
+                            if (!had_gem_suffix) {
+                                had_gem_suffix = true;
+                                detected_suffix.assign(reinterpret_cast<const char*>(raw.data() + pos + dash - 1), len - (dash - 1));
+                            }
+                            len = dash - 1;
+                        }
+                        break;
+                    }
+                }
                 if (len > 0 && len <= 32) {
                     if (bc_len == 0) bc_len = static_cast<int>(len);
                     if (static_cast<int>(len) == bc_len) {

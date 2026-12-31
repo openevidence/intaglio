@@ -4,6 +4,18 @@ from .api import Intaglio
 from .differential import differential_accessibility
 from .elements import call_accessible_elements
 from .embedding import IntaglioEmbedding, compute_same_state_log_bf_knn, fit_embedding
+from .export import (
+    export_bedgraph,
+    export_bigwig,
+    export_footprint_beds,
+    export_links_bedpe,
+    export_links_cicero,
+    export_links_interact,
+    export_narrowpeak,
+    export_tn5_tracks,
+    to_anndata,
+    to_mudata,
+)
 from .footprinting import (
     build_leaf_motif_matrices,
     compute_motif_deviations,
@@ -17,6 +29,7 @@ from .fragments import (
     from_anndata,
     from_pbx,
     from_bam,
+    from_cram,
     from_tile_matrix,
     ingest_fragments,
     from_fragments_fast,
@@ -26,16 +39,18 @@ from .gene_activity import GeneActivityMatrix
 from .io import (
     MotifPWM,
     compute_exact_pwm_threshold,
+    is_mito_chrom,
     load_chrom_sizes,
     load_tss_table,
     parse_meme_motifs,
     recalibrate_motifs_for_gc,
 )
 from .linking import link_enhancers_to_genes, to_nomos_prior
+from .qc import compute_cell_qc
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.16.2"
+__version__ = "0.16.3"
 
 __all__ = [
     "Intaglio",
@@ -52,6 +67,19 @@ __all__ = [
     "from_anndata",
     "from_pbx",
     "from_bam",
+    "from_cram",
+    "compute_cell_qc",
+    "is_mito_chrom",
+    "export_narrowpeak",
+    "export_footprint_beds",
+    "export_bedgraph",
+    "export_bigwig",
+    "export_tn5_tracks",
+    "export_links_bedpe",
+    "export_links_interact",
+    "export_links_cicero",
+    "to_anndata",
+    "to_mudata",
     "build_index",
     "inspect_index",
     "detect_chemistry",

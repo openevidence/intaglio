@@ -36,7 +36,8 @@ ds = model.ingest(
     chrom_sizes="hg38.chrom.sizes",
     fasta_path="hg38.fa",
 )
-# Also supported: intaglio.from_fastqs(...), intaglio.from_bam(...),
+# Also supported: intaglio.from_fastqs(...), intaglio.from_bam(..., tn5_shift=False),
+# intaglio.from_cram(...) (deduplicate=True by default; pass tn5_shift=True for +4/-5 shift),
 # intaglio.from_anndata("atlas.h5ad"), and intaglio.from_pbx("atlas.pbx")
 
 # 2. Automatic-rank spectral embedding and online projection for unseen cells
@@ -74,6 +75,8 @@ links = model.link_genes(tss_df, rna_counts=X_rna, rna_gene_names=gene_names)
 | TF footprinting (ENCODE K562 / GM12878 AUROC) | 0.81 / 0.82 | TOBIAS: 0.70–0.76 | Higher binding accuracy (78% / 68% precision) and 15–21x faster on CPU |
 | Differential accessibility (25 cells / 3 donors) | 78% / 41% found | SnapATAC2: 10% / edgeR: 1% | Higher sensitivity with under 0.5% wrong directions |
 | Native FASTQ alignment (multi-species SRA) | 0.7–3.9 GB RAM | chromap: 14.6–20.2 GB | 5–21x less memory and 1.6–3.7x faster |
+
+Reproduce the negative-control suite in under a minute with `python3 benchmarks/reproduce.py --quick`, or download and run the public ENCODE benchmarks with `python3 benchmarks/reproduce.py --all --data-dir ./data`.
 
 ## How it works
 

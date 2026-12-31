@@ -107,28 +107,68 @@ _FRAMES = {1: _WalshFrame(1), 20: _WalshFrame(20)}
 def _extract_edges(lib, seq_u8: np.ndarray, cuts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     if cuts.size == 0:
         return np.zeros((0, 21), dtype=np.uint8), np.zeros((0, 2), dtype=np.int32)
-    pos, cnt = np.unique(cuts, return_counts=True)
-    pos = np.ascontiguousarray(pos, dtype=np.int32)
-    cnt = np.ascontiguousarray(cnt, dtype=np.int32)
-    n = int(pos.size)
-    pairs = np.empty((2 * n, 2), dtype=np.int32)
-    codes = np.empty((2 * n, 21), dtype=np.uint8)
-    audit = np.zeros(3, dtype=np.int64)
-    m = int(
-        lib.intaglio_fp_edges(
-            seq_u8.ctypes.data, int(seq_u8.size),
-            pos.ctypes.data, cnt.ctypes.data, n,
-            pairs.ctypes.data, codes.ctypes.data, audit.ctypes.data,
+    pos, cnt = np.unique(cuts.astype(np.int64, copy=False), return_counts=True)
+    n_seq = int(seq_u8.size)
+    valid = (pos >= 10) & (pos + 11 < n_seq)
+    pos, cnt = pos[valid], cnt[valid]
+    if pos.size == 0:
+        return np.zeros((0, 21), dtype=np.uint8), np.zeros((0, 2), dtype=np.int32)
+    if int(pos[-1]) <= np.iinfo(np.int32).max - 32:
+        pos32 = np.ascontiguousarray(pos, dtype=np.int32)
+        cnt32 = np.ascontiguousarray(cnt, dtype=np.int32)
+        n = int(pos32.size)
+        pairs = np.empty((2 * n, 2), dtype=np.int32)
+        codes = np.empty((2 * n, 21), dtype=np.uint8)
+        audit = np.zeros(3, dtype=np.int64)
+        m = int(
+            lib.intaglio_fp_edges(
+                seq_u8.ctypes.data, n_seq,
+                pos32.ctypes.data, cnt32.ctypes.data, n,
+                pairs.ctypes.data, codes.ctypes.data, audit.ctypes.data,
+            )
         )
-    )
-    return np.ascontiguousarray(codes[:m]), np.ascontiguousarray(pairs[:m])
+        return np.ascontiguousarray(codes[:m]), np.ascontiguousarray(pairs[:m])
+    code_parts: List[np.ndarray] = []
+    pair_parts: List[np.ndarray] = []
+    win_bp = 1_500_000_000
+    pad = 32
+    i0 = 0
+    n_pos = int(pos.size)
+    while i0 < n_pos:
+        w_start = int(pos[i0])
+        i1 = int(np.searchsorted(pos, w_start + win_bp, side="left"))
+        while i1 < n_pos and i1 > i0 and int(pos[i1]) == int(pos[i1 - 1]) + 1:
+            i1 += 1
+        p0 = max(0, int(pos[i0]) - pad)
+        p1 = min(n_seq, int(pos[i1 - 1]) + pad)
+        sub_seq = np.ascontiguousarray(seq_u8[p0:p1], dtype=np.uint8)
+        loc_pos = np.ascontiguousarray(pos[i0:i1] - p0, dtype=np.int32)
+        loc_cnt = np.ascontiguousarray(cnt[i0:i1], dtype=np.int32)
+        nn = int(loc_pos.size)
+        sub_p = np.empty((2 * nn, 2), dtype=np.int32)
+        sub_c = np.empty((2 * nn, 21), dtype=np.uint8)
+        audit = np.zeros(3, dtype=np.int64)
+        mm = int(
+            lib.intaglio_fp_edges(
+                sub_seq.ctypes.data, int(sub_seq.size),
+                loc_pos.ctypes.data, loc_cnt.ctypes.data, nn,
+                sub_p.ctypes.data, sub_c.ctypes.data, audit.ctypes.data,
+            )
+        )
+        if mm > 0:
+            code_parts.append(np.ascontiguousarray(sub_c[:mm]))
+            pair_parts.append(np.ascontiguousarray(sub_p[:mm]))
+        i0 = i1
+    if not code_parts:
+        return np.zeros((0, 21), dtype=np.uint8), np.zeros((0, 2), dtype=np.int32)
+    return np.ascontiguousarray(np.vstack(code_parts)), np.ascontiguousarray(np.vstack(pair_parts))
 
 
 def _collapse_endpoints(left: np.ndarray, right: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     if left.size == 0:
         return (
-            np.zeros(0, dtype=np.int32),
-            np.zeros(0, dtype=np.int32),
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
             np.zeros(0, dtype=np.int64),
         )
     order = np.lexsort((right, left))
@@ -137,8 +177,8 @@ def _collapse_endpoints(left: np.ndarray, right: np.ndarray) -> Tuple[np.ndarray
     first = np.r_[True, (x[1:] != x[:-1]) | (y[1:] != y[:-1])]
     weight = np.diff(np.r_[np.flatnonzero(first), len(x)]).astype(np.int64)
     return (
-        np.ascontiguousarray(x[first], dtype=np.int32),
-        np.ascontiguousarray(y[first], dtype=np.int32),
+        np.ascontiguousarray(x[first], dtype=np.int64),
+        np.ascontiguousarray(y[first], dtype=np.int64),
         weight,
     )
 
@@ -162,8 +202,8 @@ def fit_chrom_chemistry(
     if left.size == 0:
         return None
     seq_c = np.ascontiguousarray(seq_u8, dtype=np.uint8)
-    l_c = np.ascontiguousarray(left, dtype=np.int32)
-    r_c = np.ascontiguousarray(right, dtype=np.int32)
+    l_c = np.ascontiguousarray(left, dtype=np.int64)
+    r_c = np.ascontiguousarray(right, dtype=np.int64)
     codes, pairs = _extract_edges(lib, seq_c, np.concatenate([l_c, r_c]))
     if codes.shape[0] == 0:
         return None
@@ -178,12 +218,51 @@ def fit_chrom_chemistry(
     coeff = np.zeros((_RKHS_DIM, 3), dtype=np.float64)
     scatter = np.zeros((2, 3), dtype=np.float64)
     audit = np.zeros(5, dtype=np.int64)
-    lib.intaglio_fp_clustered(
-        seq_c.ctypes.data, int(seq_c.size),
-        u_l.ctypes.data, u_r.ctypes.data, int(u_l.size),
-        mass.ctypes.data, zero_field.ctypes.data, near_field.ctypes.data,
-        coeff.ctypes.data, scatter.ctypes.data, audit.ctypes.data,
-    )
+    max_coord = int(max(int(u_l.max()), int(u_r.max()))) if u_l.size > 0 else 0
+    if max_coord <= np.iinfo(np.int32).max - 32:
+        u_l32 = np.ascontiguousarray(u_l, dtype=np.int32)
+        u_r32 = np.ascontiguousarray(u_r, dtype=np.int32)
+        lib.intaglio_fp_clustered(
+            seq_c.ctypes.data, int(seq_c.size),
+            u_l32.ctypes.data, u_r32.ctypes.data, int(u_l32.size),
+            mass.ctypes.data, zero_field.ctypes.data, near_field.ctypes.data,
+            coeff.ctypes.data, scatter.ctypes.data, audit.ctypes.data,
+        )
+    else:
+        win_bp = 1_500_000_000
+        pad = 32
+        n_seq = int(seq_c.size)
+        for w0 in range(0, n_seq, win_bp):
+            w1 = min(n_seq, w0 + win_bp)
+            m = (u_l >= w0) & (u_l < w1)
+            if not np.any(m):
+                continue
+            sub_l = u_l[m]
+            sub_r = u_r[m]
+            sub_m = np.ascontiguousarray(mass[m], dtype=np.float64)
+            p0 = max(0, int(min(int(sub_l.min()), int(sub_r.min()))) - pad)
+            p1 = min(n_seq, int(max(int(sub_l.max()), int(sub_r.max()))) + pad)
+            if p1 - p0 > np.iinfo(np.int32).max - 64:
+                in_span = (sub_r >= w0 - 10_000) & (sub_r < w1 + 10_000)
+                if not np.any(in_span):
+                    continue
+                sub_l, sub_r, sub_m = sub_l[in_span], sub_r[in_span], np.ascontiguousarray(sub_m[in_span], dtype=np.float64)
+                p0 = max(0, int(min(int(sub_l.min()), int(sub_r.min()))) - pad)
+                p1 = min(n_seq, int(max(int(sub_l.max()), int(sub_r.max()))) + pad)
+            sub_seq = np.ascontiguousarray(seq_c[p0:p1], dtype=np.uint8)
+            loc_l = np.ascontiguousarray(sub_l - p0, dtype=np.int32)
+            loc_r = np.ascontiguousarray(sub_r - p0, dtype=np.int32)
+            sub_coeff = np.zeros((_RKHS_DIM, 3), dtype=np.float64)
+            sub_scatter = np.zeros((2, 3), dtype=np.float64)
+            sub_audit = np.zeros(5, dtype=np.int64)
+            lib.intaglio_fp_clustered(
+                sub_seq.ctypes.data, int(sub_seq.size),
+                loc_l.ctypes.data, loc_r.ctypes.data, int(loc_l.size),
+                sub_m.ctypes.data, zero_field.ctypes.data, near_field.ctypes.data,
+                sub_coeff.ctypes.data, sub_scatter.ctypes.data, sub_audit.ctypes.data,
+            )
+            coeff += sub_coeff
+            scatter += sub_scatter
     return theta_by_order, (coeff, scatter)
 
 
@@ -270,13 +349,35 @@ def predict_site_bias(
     lib, seq_bytes: bytes, centers: np.ndarray, radius: int, dose: float, packed_table: np.ndarray
 ) -> np.ndarray:
     s_u8 = np.frombuffer(seq_bytes, dtype=np.uint8)
-    c_i32 = np.ascontiguousarray(centers, dtype=np.int32)
-    out = np.empty((int(c_i32.size), 2 * radius + 1), dtype=np.float32)
-    if c_i32.size == 0:
+    c_arr = np.asarray(centers, dtype=np.int64)
+    out = np.empty((int(c_arr.size), 2 * radius + 1), dtype=np.float32)
+    if c_arr.size == 0:
         return out
-    lib.intaglio_fp_table_predict(
-        s_u8.ctypes.data, int(s_u8.size),
-        c_i32.ctypes.data, int(c_i32.size), int(radius),
-        float(dose), packed_table.ctypes.data, out.ctypes.data,
-    )
+    if int(c_arr.max()) <= np.iinfo(np.int32).max - radius - 32:
+        c_i32 = np.ascontiguousarray(c_arr, dtype=np.int32)
+        lib.intaglio_fp_table_predict(
+            s_u8.ctypes.data, int(s_u8.size),
+            c_i32.ctypes.data, int(c_i32.size), int(radius),
+            float(dose), packed_table.ctypes.data, out.ctypes.data,
+        )
+        return out
+    pad = int(radius) + 32
+    win_bp = 1_500_000_000
+    n_seq = int(s_u8.size)
+    for w0 in range(0, n_seq, win_bp):
+        w1 = min(n_seq, w0 + win_bp)
+        m = (c_arr >= w0) & (c_arr < w1)
+        if not np.any(m):
+            continue
+        p0 = max(0, w0 - pad)
+        p1 = min(n_seq, w1 + pad)
+        sub_seq = np.ascontiguousarray(s_u8[p0:p1], dtype=np.uint8)
+        loc_c = np.ascontiguousarray(c_arr[m] - p0, dtype=np.int32)
+        sub_out = np.empty((int(loc_c.size), 2 * radius + 1), dtype=np.float32)
+        lib.intaglio_fp_table_predict(
+            sub_seq.ctypes.data, int(sub_seq.size),
+            loc_c.ctypes.data, int(loc_c.size), int(radius),
+            float(dose), packed_table.ctypes.data, sub_out.ctypes.data,
+        )
+        out[m] = sub_out
     return out

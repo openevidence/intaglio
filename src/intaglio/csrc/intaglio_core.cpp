@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. MIT License.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <cstddef>
@@ -109,9 +110,9 @@ inline uint32_t revcomp_kmer(uint32_t code, int k) {
 struct CellStreamState {
     uint64_t first_seen = 0;
     int32_t last_chr = -1;
-    int32_t end1 = -1;
-    int32_t end2 = -1;
-    int32_t last_start = -1;
+    int64_t end1 = -1;
+    int64_t end2 = -1;
+    int64_t last_start = -1;
     int32_t min_cid = -1;
     int32_t max_cid = -1;
     uint8_t dirty = 0;
@@ -131,6 +132,23 @@ struct FragRec4 {
     int32_t cid;
 };
 static_assert(sizeof(FragRec4) == 4 * sizeof(int32_t), "FragRec4 must be packed");
+
+static constexpr int64_t SHARD64_MAGIC = -0x494E543634LL;
+
+struct FragRec3_64 {
+    int64_t s;
+    int64_t e;
+    int64_t cell;
+};
+static_assert(sizeof(FragRec3_64) == 3 * sizeof(int64_t), "FragRec3_64 must be packed");
+
+struct FragRec4_64 {
+    int64_t s;
+    int64_t e;
+    int64_t cell;
+    int64_t cid;
+};
+static_assert(sizeof(FragRec4_64) == 4 * sizeof(int64_t), "FragRec4_64 must be packed");
 
 struct FileHandle {
     FILE* fp = nullptr;
@@ -172,8 +190,8 @@ struct CollisionSweep {
     SameGroupFn same_group_fn;
     bool has_prev = false;
     Rec prev_rec{};
-    int32_t ce1 = -1;
-    int32_t ce2 = -1;
+    int64_t ce1 = -1;
+    int64_t ce2 = -1;
 
     bool operator()(const Rec& r) {
         if (!has_prev || !same_group_fn(prev_rec, r)) {
@@ -209,7 +227,8 @@ bool recompute_shard_collisions(
     bool all_dirty,
     int64_t* cell_collisions,
     LessFn less_fn,
-    SameGroupFn same_group_fn
+    SameGroupFn same_group_fn,
+    size_t header_bytes = 0
 ) {
     if (n_rec == 0) return true;
     constexpr size_t MAX_IN_MEM_RECS = std::max<size_t>(1, static_cast<size_t>(INTAGLIO_COLLISION_MEM_RECS));
@@ -228,6 +247,7 @@ bool recompute_shard_collisions(
 
     FileHandle rf(std::fopen(shard_path.c_str(), "rb"));
     if (!rf.fp) return false;
+    if (header_bytes > 0 && std::fseek(rf.fp, static_cast<long>(header_bytes), SEEK_SET) != 0) return false;
 
     // Fast in-memory path when the entire shard fits within the memory budget.
     if (n_rec <= MAX_IN_MEM_RECS) {
@@ -479,6 +499,237 @@ bool recompute_shard_collisions(
     return merge_runs(run_files, run_counts, sweep_consumer);
 }
 
+// Bounded-RAM exact PCR deduplication and coordinate-sorted rewrite of a binary shard
+// (handles both in-memory <= MAX_IN_MEM_RECS and arbitrary external k-way merge sizes).
+template <typename Rec, typename LessFn, typename EqFn, typename OnUniqueFn>
+bool dedup_and_rewrite_shard(
+    const std::string& shard_path,
+    size_t n_rec,
+    const std::string& tmp_prefix,
+    bool keep_rewritten_file,
+    LessFn less_fn,
+    EqFn eq_fn,
+    OnUniqueFn on_unique,
+    const void* header_data = nullptr,
+    size_t header_bytes = 0
+) {
+    if (n_rec == 0) return true;
+    constexpr size_t MAX_IN_MEM_RECS = std::max<size_t>(1, static_cast<size_t>(INTAGLIO_COLLISION_MEM_RECS));
+    constexpr size_t MAX_MERGE_WAYS = std::max<size_t>(2, static_cast<size_t>(INTAGLIO_COLLISION_MERGE_WAYS));
+
+    TmpFileGuard tmp_guard;
+    FileHandle rf(std::fopen(shard_path.c_str(), "rb"));
+    if (!rf.fp) return false;
+    if (header_bytes > 0 && std::fseek(rf.fp, static_cast<long>(header_bytes), SEEK_SET) != 0) return false;
+
+    const std::string out_tmp = tmp_prefix + "_dedup_out.bin";
+
+    // Fast in-memory path
+    if (n_rec <= MAX_IN_MEM_RECS) {
+        std::vector<Rec> recs(n_rec);
+        size_t nr = std::fread(recs.data(), sizeof(Rec), n_rec, rf.fp);
+        (void)rf.close();
+        if (nr != n_rec) return false;
+        std::sort(recs.begin(), recs.end(), less_fn);
+        size_t w = 0;
+        for (size_t i = 0; i < recs.size(); ++i) {
+            if (w == 0 || !eq_fn(recs[w - 1], recs[i])) {
+                recs[w++] = recs[i];
+                on_unique(recs[w - 1]);
+            }
+        }
+        recs.resize(w);
+        if (keep_rewritten_file) {
+            FileHandle wf(std::fopen(out_tmp.c_str(), "wb"));
+            if (!wf.fp) return false;
+            tmp_guard.add(out_tmp);
+            bool ok = true;
+            if (header_bytes > 0 && header_data != nullptr) {
+                if (std::fwrite(header_data, 1, header_bytes, wf.fp) != header_bytes) ok = false;
+            }
+            if (ok && !recs.empty() && std::fwrite(recs.data(), sizeof(Rec), recs.size(), wf.fp) != recs.size()) ok = false;
+            if (!wf.close()) ok = false;
+            if (!ok) return false;
+            if (std::remove(shard_path.c_str()) != 0) {}
+            if (std::rename(out_tmp.c_str(), shard_path.c_str()) != 0) return false;
+        }
+        return true;
+    }
+
+    // External sorted-run spill path
+    std::vector<std::string> run_files;
+    std::vector<size_t> run_counts;
+    size_t run_seq = 0;
+    std::vector<Rec> run_buf;
+    run_buf.reserve(MAX_IN_MEM_RECS);
+
+    size_t rem = n_rec;
+    while (rem > 0) {
+        size_t want = std::min<size_t>(rem, MAX_IN_MEM_RECS);
+        run_buf.resize(want);
+        size_t nr = std::fread(run_buf.data(), sizeof(Rec), want, rf.fp);
+        if (nr != want) return false;
+        rem -= nr;
+        std::sort(run_buf.begin(), run_buf.end(), less_fn);
+        size_t w = 0;
+        for (size_t i = 0; i < run_buf.size(); ++i) {
+            if (w == 0 || !eq_fn(run_buf[w - 1], run_buf[i])) run_buf[w++] = run_buf[i];
+        }
+        run_buf.resize(w);
+        std::string rpath = tmp_prefix + "_dr" + std::to_string(run_seq++) + ".tmp";
+        FileHandle wf(std::fopen(rpath.c_str(), "wb"));
+        if (!wf.fp) return false;
+        tmp_guard.add(rpath);
+        bool ok = run_buf.empty() || (std::fwrite(run_buf.data(), sizeof(Rec), run_buf.size(), wf.fp) == run_buf.size());
+        if (!wf.close()) ok = false;
+        if (!ok) return false;
+        run_files.push_back(std::move(rpath));
+        run_counts.push_back(run_buf.size());
+        run_buf.clear();
+    }
+    (void)rf.close();
+    std::vector<Rec>().swap(run_buf);
+
+    struct RunReader {
+        FileHandle fh;
+        std::string path;
+        size_t remaining = 0;
+        std::vector<Rec> buf;
+        size_t pos = 0;
+        size_t len = 0;
+        bool refill() {
+            size_t want = std::min<size_t>(remaining, buf.size());
+            if (want == 0) { (void)fh.close(); pos = len = 0; return true; }
+            size_t nr = std::fread(buf.data(), sizeof(Rec), want, fh.fp);
+            if (nr != want) return false;
+            remaining -= nr; pos = 0; len = nr;
+            if (remaining == 0) (void)fh.close();
+            return true;
+        }
+    };
+
+    auto merge_runs = [&](const std::vector<std::string>& files,
+                          const std::vector<size_t>& counts,
+                          auto&& consumer_fn) -> bool {
+        const size_t k = files.size();
+        const size_t way_buf_recs = std::max<size_t>(1, std::min<size_t>(65536, MAX_IN_MEM_RECS / std::max<size_t>(1, k)));
+        std::vector<RunReader> readers;
+        readers.reserve(k);
+        struct HeapNode { Rec rec; size_t way; };
+        auto heap_cmp = [&](const HeapNode& a, const HeapNode& b) {
+            if (less_fn(b.rec, a.rec)) return true;
+            if (less_fn(a.rec, b.rec)) return false;
+            return a.way > b.way;
+        };
+        std::priority_queue<HeapNode, std::vector<HeapNode>, decltype(heap_cmp)> pq(heap_cmp);
+        bool ok = true;
+        for (size_t w = 0; w < k; ++w) {
+            RunReader rr;
+            rr.path = files[w];
+            rr.remaining = counts[w];
+            if (rr.remaining == 0) { readers.push_back(std::move(rr)); continue; }
+            rr.fh = FileHandle(std::fopen(rr.path.c_str(), "rb"));
+            if (!rr.fh.fp) { ok = false; break; }
+            rr.buf.resize(std::min<size_t>(way_buf_recs, rr.remaining));
+            if (!rr.refill()) { ok = false; break; }
+            if (rr.pos < rr.len) pq.push(HeapNode{rr.buf[rr.pos++], w});
+            readers.push_back(std::move(rr));
+        }
+        while (ok && !pq.empty()) {
+            HeapNode top = pq.top(); pq.pop();
+            if (!consumer_fn(top.rec)) { ok = false; break; }
+            RunReader& rr = readers[top.way];
+            if (rr.pos < rr.len) pq.push(HeapNode{rr.buf[rr.pos++], top.way});
+            else if (rr.remaining > 0) {
+                if (!rr.refill()) { ok = false; break; }
+                if (rr.pos < rr.len) pq.push(HeapNode{rr.buf[rr.pos++], top.way});
+            }
+        }
+        for (auto& rr : readers) (void)rr.fh.close();
+        for (const auto& f : files) (void)std::remove(f.c_str());
+        return ok;
+    };
+
+    const size_t out_buf_cap = std::max<size_t>(1, std::min<size_t>(65536, MAX_IN_MEM_RECS));
+    while (run_files.size() > MAX_MERGE_WAYS) {
+        std::vector<std::string> next_files;
+        std::vector<size_t> next_counts;
+        for (size_t i = 0; i < run_files.size(); i += MAX_MERGE_WAYS) {
+            size_t j = std::min<size_t>(run_files.size(), i + MAX_MERGE_WAYS);
+            if (j - i == 1) { next_files.push_back(std::move(run_files[i])); next_counts.push_back(run_counts[i]); continue; }
+            std::string mpath = tmp_prefix + "_dr" + std::to_string(run_seq++) + ".tmp";
+            FileHandle mwf(std::fopen(mpath.c_str(), "wb"));
+            if (!mwf.fp) return false;
+            tmp_guard.add(mpath);
+            std::vector<Rec> out_buf; out_buf.reserve(out_buf_cap);
+            size_t merged_cnt = 0;
+            bool has_prev = false; Rec prev{};
+            auto write_consumer = [&](const Rec& r) -> bool {
+                if (has_prev && eq_fn(prev, r)) return true;
+                has_prev = true; prev = r;
+                out_buf.push_back(r);
+                ++merged_cnt;
+                if (out_buf.size() >= out_buf_cap) {
+                    if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), mwf.fp) != out_buf.size()) return false;
+                    out_buf.clear();
+                }
+                return true;
+            };
+            std::vector<std::string> sf(run_files.begin() + static_cast<std::ptrdiff_t>(i), run_files.begin() + static_cast<std::ptrdiff_t>(j));
+            std::vector<size_t> sc(run_counts.begin() + static_cast<std::ptrdiff_t>(i), run_counts.begin() + static_cast<std::ptrdiff_t>(j));
+            bool ok = merge_runs(sf, sc, write_consumer);
+            if (ok && !out_buf.empty()) {
+                if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), mwf.fp) != out_buf.size()) ok = false;
+            }
+            if (!mwf.close()) ok = false;
+            if (!ok) return false;
+            next_files.push_back(std::move(mpath));
+            next_counts.push_back(merged_cnt);
+        }
+        run_files = std::move(next_files);
+        run_counts = std::move(next_counts);
+    }
+
+    FileHandle wf;
+    if (keep_rewritten_file) {
+        wf = FileHandle(std::fopen(out_tmp.c_str(), "wb"));
+        if (!wf.fp) return false;
+        tmp_guard.add(out_tmp);
+        if (header_bytes > 0 && header_data != nullptr) {
+            if (std::fwrite(header_data, 1, header_bytes, wf.fp) != header_bytes) return false;
+        }
+    }
+    std::vector<Rec> out_buf;
+    if (keep_rewritten_file) out_buf.reserve(out_buf_cap);
+    bool has_prev = false;
+    Rec prev{};
+    auto final_consumer = [&](const Rec& r) -> bool {
+        if (has_prev && eq_fn(prev, r)) return true;
+        has_prev = true;
+        prev = r;
+        on_unique(r);
+        if (keep_rewritten_file) {
+            out_buf.push_back(r);
+            if (out_buf.size() >= out_buf_cap) {
+                if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), wf.fp) != out_buf.size()) return false;
+                out_buf.clear();
+            }
+        }
+        return true;
+    };
+    bool ok = merge_runs(run_files, run_counts, final_consumer);
+    if (keep_rewritten_file) {
+        if (ok && !out_buf.empty()) {
+            if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), wf.fp) != out_buf.size()) ok = false;
+        }
+        if (!wf.close()) ok = false;
+        if (!ok) return false;
+        if (std::remove(shard_path.c_str()) != 0) {}
+        if (std::rename(out_tmp.c_str(), shard_path.c_str()) != 0) return false;
+    }
+    return ok;
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -490,8 +741,38 @@ extern "C" {
 
 namespace ingest {
 
-struct Frag { int32_t cid, s, e, cell; };
+struct Frag { int32_t cid; int64_t s, e; int32_t cell; };
+static constexpr int32_t CID_EXCLUDED_MITO = -2;
 using NameMap = std::unordered_map<std::string_view, int32_t>;
+
+static inline bool eq_icase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+
+static inline bool starts_icase(std::string_view s, std::string_view pfx) {
+    if (s.size() < pfx.size()) return false;
+    return eq_icase(s.substr(0, pfx.size()), pfx);
+}
+
+static inline bool is_mito_name(std::string_view name) {
+    return eq_icase(name, "chrM") || eq_icase(name, "chrMT") || eq_icase(name, "MT") || eq_icase(name, "M") ||
+           starts_icase(name, "NC_012920") || starts_icase(name, "NC_005089") ||
+           starts_icase(name, "NC_024511") || starts_icase(name, "NC_001328");
+}
+
+static std::vector<uint8_t> mito_flags_for_chroms(const char* flat, int32_t n) {
+    std::vector<uint8_t> flags(static_cast<size_t>(std::max(n, 0)), 0);
+    for (int32_t i = 0; i < n; ++i) {
+        const size_t len = std::strlen(flat);
+        flags[static_cast<size_t>(i)] = is_mito_name(std::string_view(flat, len)) ? 1 : 0;
+        flat += len + 1;
+    }
+    return flags;
+}
 
 static NameMap name_map(const char* flat, int32_t n) {
     NameMap m;
@@ -511,16 +792,40 @@ static inline size_t cstr_len_bounded(const char* p, size_t max_len) {
 
 class FragmentSink {
 public:
-    FragmentSink(int32_t n_cells, int32_t n_chroms, int64_t* hist, int64_t* nfrag, int64_t* coll, const char* dir)
-        : hist_(hist), nfrag_(nfrag), coll_(coll), dir_(dir ? dir : ""), n_chroms_(n_chroms),
+    FragmentSink(
+        int32_t n_cells, int32_t n_chroms, int64_t* hist, int64_t* nfrag, int64_t* coll, const char* dir,
+        int64_t* cell_mito = nullptr, int64_t* cell_nfr = nullptr, int64_t* cell_mono = nullptr,
+        std::vector<uint8_t> chrom_is_mito = {}, bool deduplicate = false, const int64_t* chrom_lengths = nullptr
+    )
+        : hist_(hist), nfrag_(nfrag), coll_(coll), cell_mito_(cell_mito), cell_nfr_(cell_nfr),
+          cell_mono_(cell_mono), chrom_is_mito_(std::move(chrom_is_mito)), deduplicate_(deduplicate),
+          dir_(dir ? dir : ""), n_cells_(n_cells), n_chroms_(n_chroms),
           n_direct_(n_chroms <= 256 ? n_chroms : 255), state_(static_cast<size_t>(std::max(n_cells, 0))),
           left_(static_cast<size_t>(std::max(n_chroms, 0)), 0), files_(static_cast<size_t>(n_shards())),
-          bufs_(static_cast<size_t>(n_shards())), counts_(static_cast<size_t>(n_shards()), 0) {}
+          bufs_(static_cast<size_t>(n_shards())), bufs64_(static_cast<size_t>(n_shards())),
+          shard_is_64_(static_cast<size_t>(n_shards()), 0), counts_(static_cast<size_t>(n_shards()), 0) {
+        if (chrom_lengths != nullptr) {
+            for (int32_t c = 0; c < n_chroms_; ++c) {
+                if (chrom_lengths[c] > static_cast<int64_t>(INT32_MAX)) {
+                    shard_is_64_[static_cast<size_t>(std::min(c, n_direct_))] = 1;
+                }
+            }
+        }
+    }
 
     bool open() {
         for (int32_t k = 0; !dir_.empty() && k < n_shards(); ++k) {
             files_[k] = FileHandle(std::fopen(shard_path(k).c_str(), "wb"));
             if (!files_[k].fp) return false;
+            if (shard_is_64_[static_cast<size_t>(k)]) {
+                if (k < n_direct_) {
+                    const int64_t h3[3] = {SHARD64_MAGIC, 1LL, 0LL};
+                    if (std::fwrite(h3, sizeof(int64_t), 3, files_[k].fp) != 3) return false;
+                } else {
+                    const int64_t h4[4] = {SHARD64_MAGIC, 1LL, 0LL, 0LL};
+                    if (std::fwrite(h4, sizeof(int64_t), 4, files_[k].fp) != 4) return false;
+                }
+            }
         }
         return true;
     }
@@ -528,52 +833,95 @@ public:
     void add(const Frag& f) {
         const int64_t flen = static_cast<int64_t>(f.e) - static_cast<int64_t>(f.s);
         if (flen <= 0) return;
-        hist_[std::min<int64_t>(flen, 1023)] += 1;
-        nfrag_[f.cell] += 1;
-        ++seq_;
-        if (f.cid != prev_cid_) {
-            if (prev_cid_ >= 0) left_[prev_cid_] = seq_;
-            prev_cid_ = f.cid;
-        }
-        CellStreamState& st = state_[f.cell];
-        if (st.first_seen == 0) {
-            st.first_seen = seq_;
-            st.min_cid = st.max_cid = f.cid;
-        } else {
-            st.min_cid = std::min(st.min_cid, f.cid);
-            st.max_cid = std::max(st.max_cid, f.cid);
-        }
-        if (!st.dirty) {
-            if (st.last_chr == f.cid) {
-                if (f.s < st.last_start) {
-                    st.dirty = 1;
-                    ++n_dirty_;
-                } else {
-                    if (f.s < st.end1 && f.s < st.end2) coll_[f.cell] += 1;
-                    if (f.e > st.end1) { st.end2 = st.end1; st.end1 = f.e; }
-                    else if (f.e > st.end2) st.end2 = f.e;
-                }
-            } else {
-                if (st.last_chr >= 0 && left_[f.cid] > st.first_seen) { st.dirty = 1; ++n_dirty_; }
-                st.last_chr = f.cid;
-                st.end1 = f.e;
-                st.end2 = -1;
+        if (f.cid == CID_EXCLUDED_MITO) {
+            if (!cell_mito_) return;
+            if (!deduplicate_ || dir_.empty()) {
+                cell_mito_[f.cell] += 1;
+                return;
             }
-            st.last_start = f.s;
+            if (!mito_file_.fp) {
+                mito_path_ = dir_ + "/.intaglio_mito_excl.bin";
+                mito_file_ = FileHandle(std::fopen(mito_path_.c_str(), "wb"));
+                if (!mito_file_.fp) { ok_ = false; return; }
+            }
+            mito_buf_.insert(mito_buf_.end(), {static_cast<int32_t>(f.s), static_cast<int32_t>(f.e), f.cell});
+            ++mito_count_;
+            if (mito_buf_.size() >= 3 * 16384) flush_mito();
+            return;
+        }
+        if (!deduplicate_) {
+            hist_[std::min<int64_t>(flen, 1023)] += 1;
+            nfrag_[f.cell] += 1;
+            if (cell_nfr_ && flen < 147) cell_nfr_[f.cell] += 1;
+            else if (cell_mono_ && flen >= 147 && flen <= 294) cell_mono_[f.cell] += 1;
+            if (cell_mito_ && static_cast<size_t>(f.cid) < chrom_is_mito_.size() && chrom_is_mito_[static_cast<size_t>(f.cid)]) {
+                cell_mito_[f.cell] += 1;
+            }
+            ++seq_;
+            if (f.cid != prev_cid_) {
+                if (prev_cid_ >= 0) left_[prev_cid_] = seq_;
+                prev_cid_ = f.cid;
+            }
+            CellStreamState& st = state_[f.cell];
+            if (st.first_seen == 0) {
+                st.first_seen = seq_;
+                st.min_cid = st.max_cid = f.cid;
+            } else {
+                st.min_cid = std::min(st.min_cid, f.cid);
+                st.max_cid = std::max(st.max_cid, f.cid);
+            }
+            if (!st.dirty) {
+                if (st.last_chr == f.cid) {
+                    if (f.s < st.last_start) {
+                        st.dirty = 1;
+                        ++n_dirty_;
+                    } else {
+                        if (f.s < st.end1 && f.s < st.end2) coll_[f.cell] += 1;
+                        if (f.e > st.end1) { st.end2 = st.end1; st.end1 = f.e; }
+                        else if (f.e > st.end2) st.end2 = f.e;
+                    }
+                } else {
+                    if (st.last_chr >= 0 && left_[f.cid] > st.first_seen) { st.dirty = 1; ++n_dirty_; }
+                    st.last_chr = f.cid;
+                    st.end1 = f.e;
+                    st.end2 = -1;
+                }
+                st.last_start = f.s;
+            }
         }
         const int32_t k = std::min(f.cid, n_direct_);
         counts_[k] += 1;
         if (dir_.empty()) return;
-        auto& b = bufs_[k];
-        b.insert(b.end(), {f.s, f.e, f.cell});
-        if (k == n_direct_) b.push_back(f.cid);
-        if (b.size() >= 4 * 16384) flush(k);
+        if (shard_is_64_[static_cast<size_t>(k)]) {
+            auto& b64 = bufs64_[static_cast<size_t>(k)];
+            b64.insert(b64.end(), {f.s, f.e, static_cast<int64_t>(f.cell)});
+            if (k == n_direct_) b64.push_back(static_cast<int64_t>(f.cid));
+            if (b64.size() >= 4 * 16384) flush(k);
+        } else {
+            auto& b = bufs_[static_cast<size_t>(k)];
+            b.insert(b.end(), {static_cast<int32_t>(f.s), static_cast<int32_t>(f.e), f.cell});
+            if (k == n_direct_) b.push_back(f.cid);
+            if (b.size() >= 4 * 16384) flush(k);
+        }
     }
 
     int64_t finish() {
         for (int32_t k = 0; !dir_.empty() && k < n_shards(); ++k) {
             flush(k);
             if (!files_[k].close()) ok_ = false;
+        }
+        if (mito_file_.fp) {
+            flush_mito();
+            if (!mito_file_.close()) ok_ = false;
+        }
+        if (deduplicate_) {
+            if (dir_.empty()) return -5;
+            if (ok_) dedup_all();
+            if (!mito_path_.empty()) {
+                (void)std::remove(mito_path_.c_str());
+                mito_path_.clear();
+            }
+            return ok_ ? static_cast<int64_t>(seq_) : -4;
         }
         if (n_dirty_ > 0 && dir_.empty()) return -5;
         if (n_dirty_ > 0 && ok_) recount();
@@ -584,9 +932,178 @@ private:
     int32_t n_shards() const { return n_chroms_ > 256 ? 256 : std::max(n_chroms_, 0); }
     std::string shard_path(int32_t k) const { return dir_ + (k == n_direct_ ? std::string("/chr_pooled.bin") : "/chr_" + std::to_string(k) + ".bin"); }
     void flush(int32_t k) {
-        auto& b = bufs_[k];
-        if (!b.empty() && std::fwrite(b.data(), sizeof(int32_t), b.size(), files_[k].fp) != b.size()) ok_ = false;
-        b.clear();
+        if (shard_is_64_[static_cast<size_t>(k)]) {
+            auto& b64 = bufs64_[static_cast<size_t>(k)];
+            if (!b64.empty() && std::fwrite(b64.data(), sizeof(int64_t), b64.size(), files_[k].fp) != b64.size()) ok_ = false;
+            b64.clear();
+        } else {
+            auto& b = bufs_[static_cast<size_t>(k)];
+            if (!b.empty() && std::fwrite(b.data(), sizeof(int32_t), b.size(), files_[k].fp) != b.size()) ok_ = false;
+            b.clear();
+        }
+    }
+    void flush_mito() {
+        if (!mito_buf_.empty() && std::fwrite(mito_buf_.data(), sizeof(int32_t), mito_buf_.size(), mito_file_.fp) != mito_buf_.size()) ok_ = false;
+        mito_buf_.clear();
+    }
+    void dedup_all() {
+        std::fill(hist_, hist_ + 1024, 0);
+        if (n_cells_ > 0) {
+            std::fill(nfrag_, nfrag_ + n_cells_, 0);
+            std::fill(coll_, coll_ + n_cells_, 0);
+            if (cell_mito_) std::fill(cell_mito_, cell_mito_ + n_cells_, 0);
+            if (cell_nfr_) std::fill(cell_nfr_, cell_nfr_ + n_cells_, 0);
+            if (cell_mono_) std::fill(cell_mono_, cell_mono_ + n_cells_, 0);
+        }
+        seq_ = 0;
+        try {
+            const size_t nc = static_cast<size_t>(std::max(n_cells_, 0));
+            int d_threads = 1;
+#ifdef _OPENMP
+            if (n_direct_ > 1 && nc <= 400000ULL) {
+                d_threads = std::max(1, std::min<int>(4, std::min<int>(omp_get_max_threads(), n_direct_)));
+            }
+#endif
+            struct ShardAccum {
+                std::array<int64_t, 1024> hist{};
+                std::vector<int64_t> nfrag;
+                std::vector<int64_t> coll;
+                std::vector<int64_t> mito;
+                std::vector<int64_t> nfr;
+                std::vector<int64_t> mono;
+                uint64_t seq = 0;
+                bool ok = true;
+            };
+            std::vector<ShardAccum> tacc(static_cast<size_t>(d_threads));
+            for (int t = 0; t < d_threads; ++t) {
+                tacc[static_cast<size_t>(t)].hist.fill(0);
+                tacc[static_cast<size_t>(t)].nfrag.assign(nc, 0);
+                tacc[static_cast<size_t>(t)].coll.assign(nc, 0);
+                if (cell_mito_) tacc[static_cast<size_t>(t)].mito.assign(nc, 0);
+                if (cell_nfr_) tacc[static_cast<size_t>(t)].nfr.assign(nc, 0);
+                if (cell_mono_) tacc[static_cast<size_t>(t)].mono.assign(nc, 0);
+            }
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(d_threads) if(d_threads > 1)
+#endif
+            {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+#else
+                const int tid = 0;
+#endif
+                auto& acc = tacc[static_cast<size_t>(tid)];
+                std::vector<int64_t> e1(nc, -1);
+                std::vector<int64_t> e2(nc, -1);
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 1)
+#endif
+                for (int32_t k = 0; k < n_direct_; ++k) {
+                    if (!acc.ok || counts_[k] == 0) continue;
+                    std::fill(e1.begin(), e1.end(), -1);
+                    std::fill(e2.begin(), e2.end(), -1);
+                    const std::string tmp = dir_ + "/.intaglio_dedup_" + std::to_string(k);
+                    const bool is_m = static_cast<size_t>(k) < chrom_is_mito_.size() && chrom_is_mito_[static_cast<size_t>(k)];
+                    auto on_u = [&](int64_t rs, int64_t re, int64_t rcell) {
+                        const int64_t flen = re - rs;
+                        acc.hist[static_cast<size_t>(std::min<int64_t>(flen, 1023))] += 1;
+                        const size_t cu = static_cast<size_t>(rcell);
+                        acc.nfrag[cu] += 1;
+                        if (cell_nfr_ && flen < 147) acc.nfr[cu] += 1;
+                        else if (cell_mono_ && flen >= 147 && flen <= 294) acc.mono[cu] += 1;
+                        if (cell_mito_ && is_m) acc.mito[cu] += 1;
+                        if (rs < e1[cu] && rs < e2[cu]) acc.coll[cu] += 1;
+                        if (re >= e1[cu]) { e2[cu] = e1[cu]; e1[cu] = re; }
+                        else if (re > e2[cu]) { e2[cu] = re; }
+                        ++acc.seq;
+                    };
+                    try {
+                        if (shard_is_64_[static_cast<size_t>(k)]) {
+                            const int64_t h3[3] = {SHARD64_MAGIC, 1LL, 0LL};
+                            acc.ok = dedup_and_rewrite_shard<FragRec3_64>(
+                                shard_path(k), counts_[k], tmp, true,
+                                [](const FragRec3_64& a, const FragRec3_64& b) { return std::tie(a.s, a.e, a.cell) < std::tie(b.s, b.e, b.cell); },
+                                [](const FragRec3_64& a, const FragRec3_64& b) { return a.s == b.s && a.e == b.e && a.cell == b.cell; },
+                                [&](const FragRec3_64& r) { on_u(r.s, r.e, r.cell); },
+                                h3, sizeof(h3)
+                            );
+                        } else {
+                            acc.ok = dedup_and_rewrite_shard<FragRec3>(
+                                shard_path(k), counts_[k], tmp, true,
+                                [](const FragRec3& a, const FragRec3& b) { return std::tie(a.s, a.e, a.cell) < std::tie(b.s, b.e, b.cell); },
+                                [](const FragRec3& a, const FragRec3& b) { return a.s == b.s && a.e == b.e && a.cell == b.cell; },
+                                [&](const FragRec3& r) { on_u(r.s, r.e, r.cell); }
+                            );
+                        }
+                    } catch (...) { acc.ok = false; }
+                }
+            }
+            for (const auto& acc : tacc) {
+                if (!acc.ok) ok_ = false;
+                seq_ += acc.seq;
+                for (int j = 0; j < 1024; ++j) hist_[j] += acc.hist[static_cast<size_t>(j)];
+                for (size_t i = 0; i < nc; ++i) {
+                    nfrag_[i] += acc.nfrag[i];
+                    coll_[i] += acc.coll[i];
+                    if (cell_mito_) cell_mito_[i] += acc.mito[i];
+                    if (cell_nfr_) cell_nfr_[i] += acc.nfr[i];
+                    if (cell_mono_) cell_mono_[i] += acc.mono[i];
+                }
+            }
+            std::vector<int64_t> e1(nc, -1);
+            std::vector<int64_t> e2(nc, -1);
+            for (int32_t k = n_direct_; k < n_shards() && ok_; ++k) {
+                if (counts_[k] == 0) continue;
+                const std::string tmp = dir_ + "/.intaglio_dedup_" + std::to_string(k);
+                int64_t cur_cid = -1;
+                auto on_u4 = [&](int64_t rcid, int64_t rs, int64_t re, int64_t rcell) {
+                    if (rcid != cur_cid) {
+                        cur_cid = rcid;
+                        std::fill(e1.begin(), e1.end(), -1);
+                        std::fill(e2.begin(), e2.end(), -1);
+                    }
+                    const int64_t flen = re - rs;
+                    hist_[std::min<int64_t>(flen, 1023)] += 1;
+                    nfrag_[rcell] += 1;
+                    if (cell_nfr_ && flen < 147) cell_nfr_[rcell] += 1;
+                    else if (cell_mono_ && flen >= 147 && flen <= 294) cell_mono_[rcell] += 1;
+                    if (cell_mito_ && static_cast<size_t>(rcid) < chrom_is_mito_.size() && chrom_is_mito_[static_cast<size_t>(rcid)]) {
+                        cell_mito_[rcell] += 1;
+                    }
+                    const size_t cu = static_cast<size_t>(rcell);
+                    if (rs < e1[cu] && rs < e2[cu]) coll_[rcell] += 1;
+                    if (re >= e1[cu]) { e2[cu] = e1[cu]; e1[cu] = re; }
+                    else if (re > e2[cu]) { e2[cu] = re; }
+                    ++seq_;
+                };
+                if (shard_is_64_[static_cast<size_t>(k)]) {
+                    const int64_t h4[4] = {SHARD64_MAGIC, 1LL, 0LL, 0LL};
+                    ok_ = dedup_and_rewrite_shard<FragRec4_64>(
+                        shard_path(k), counts_[k], tmp, true,
+                        [](const FragRec4_64& a, const FragRec4_64& b) { return std::tie(a.cid, a.s, a.e, a.cell) < std::tie(b.cid, b.s, b.e, b.cell); },
+                        [](const FragRec4_64& a, const FragRec4_64& b) { return a.cid == b.cid && a.s == b.s && a.e == b.e && a.cell == b.cell; },
+                        [&](const FragRec4_64& r) { on_u4(r.cid, r.s, r.e, r.cell); },
+                        h4, sizeof(h4)
+                    );
+                } else {
+                    ok_ = dedup_and_rewrite_shard<FragRec4>(
+                        shard_path(k), counts_[k], tmp, true,
+                        [](const FragRec4& a, const FragRec4& b) { return std::tie(a.cid, a.s, a.e, a.cell) < std::tie(b.cid, b.s, b.e, b.cell); },
+                        [](const FragRec4& a, const FragRec4& b) { return a.cid == b.cid && a.s == b.s && a.e == b.e && a.cell == b.cell; },
+                        [&](const FragRec4& r) { on_u4(r.cid, r.s, r.e, r.cell); }
+                    );
+                }
+            }
+            if (ok_ && cell_mito_ && mito_count_ > 0 && !mito_path_.empty()) {
+                const std::string mtmp = dir_ + "/.intaglio_dedup_mito";
+                ok_ = dedup_and_rewrite_shard<FragRec3>(
+                    mito_path_, mito_count_, mtmp, /*keep_rewritten_file=*/false,
+                    [](const FragRec3& a, const FragRec3& b) { return std::tie(a.s, a.e, a.cell) < std::tie(b.s, b.e, b.cell); },
+                    [](const FragRec3& a, const FragRec3& b) { return a.s == b.s && a.e == b.e && a.cell == b.cell; },
+                    [&](const FragRec3& r) { cell_mito_[r.cell] += 1; }
+                );
+            }
+        } catch (...) { ok_ = false; }
     }
     void recount() {
         int32_t lo = n_chroms_, hi = -1;
@@ -602,26 +1119,49 @@ private:
                 if (counts_[k] == 0 || hi < k || (k < n_direct_ && lo > k)) continue;
                 const std::string tmp = dir_ + "/.intaglio_coll_" + std::to_string(k);
                 if (k < n_direct_) {
-                    ok_ = recompute_shard_collisions<FragRec3>(shard_path(k), counts_[k], tmp, state_, all, coll_,
-                        [](const FragRec3& a, const FragRec3& b) { return std::tie(a.cell, a.s, a.e) < std::tie(b.cell, b.s, b.e); },
-                        [](const FragRec3& a, const FragRec3& b) { return a.cell == b.cell; });
+                    if (shard_is_64_[static_cast<size_t>(k)]) {
+                        ok_ = recompute_shard_collisions<FragRec3_64>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                            [](const FragRec3_64& a, const FragRec3_64& b) { return std::tie(a.cell, a.s, a.e) < std::tie(b.cell, b.s, b.e); },
+                            [](const FragRec3_64& a, const FragRec3_64& b) { return a.cell == b.cell; },
+                            sizeof(FragRec3_64));
+                    } else {
+                        ok_ = recompute_shard_collisions<FragRec3>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                            [](const FragRec3& a, const FragRec3& b) { return std::tie(a.cell, a.s, a.e) < std::tie(b.cell, b.s, b.e); },
+                            [](const FragRec3& a, const FragRec3& b) { return a.cell == b.cell; });
+                    }
                 } else {
-                    ok_ = recompute_shard_collisions<FragRec4>(shard_path(k), counts_[k], tmp, state_, all, coll_,
-                        [](const FragRec4& a, const FragRec4& b) { return std::tie(a.cid, a.cell, a.s, a.e) < std::tie(b.cid, b.cell, b.s, b.e); },
-                        [](const FragRec4& a, const FragRec4& b) { return a.cid == b.cid && a.cell == b.cell; });
+                    if (shard_is_64_[static_cast<size_t>(k)]) {
+                        ok_ = recompute_shard_collisions<FragRec4_64>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                            [](const FragRec4_64& a, const FragRec4_64& b) { return std::tie(a.cid, a.cell, a.s, a.e) < std::tie(b.cid, b.cell, b.s, b.e); },
+                            [](const FragRec4_64& a, const FragRec4_64& b) { return a.cid == b.cid && a.cell == b.cell; },
+                            sizeof(FragRec4_64));
+                    } else {
+                        ok_ = recompute_shard_collisions<FragRec4>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                            [](const FragRec4& a, const FragRec4& b) { return std::tie(a.cid, a.cell, a.s, a.e) < std::tie(b.cid, b.cell, b.s, b.e); },
+                            [](const FragRec4& a, const FragRec4& b) { return a.cid == b.cid && a.cell == b.cell; });
+                    }
                 }
             }
         } catch (...) { ok_ = false; }
     }
 
     int64_t *hist_, *nfrag_, *coll_;
+    int64_t *cell_mito_, *cell_nfr_, *cell_mono_;
+    std::vector<uint8_t> chrom_is_mito_;
+    bool deduplicate_ = false;
     std::string dir_;
-    int32_t n_chroms_, n_direct_, prev_cid_ = -1;
+    int32_t n_cells_, n_chroms_, n_direct_, prev_cid_ = -1;
     std::vector<CellStreamState> state_;
     std::vector<uint64_t> left_;
     std::vector<FileHandle> files_;
     std::vector<std::vector<int32_t>> bufs_;
+    std::vector<std::vector<int64_t>> bufs64_;
+    std::vector<uint8_t> shard_is_64_;
     std::vector<size_t> counts_;
+    FileHandle mito_file_;
+    std::string mito_path_;
+    std::vector<int32_t> mito_buf_;
+    size_t mito_count_ = 0;
     uint64_t seq_ = 0;
     size_t n_dirty_ = 0;
     bool ok_ = true;
@@ -846,16 +1386,23 @@ struct TextReader {
         const std::string_view name(s, static_cast<size_t>(t1 - s));
         if (name != chrom) {
             const auto it = chroms.find(name);
-            cid = it == chroms.end() ? -1 : it->second;
+            if (it != chroms.end()) cid = it->second;
+            else cid = is_mito_name(name) ? CID_EXCLUDED_MITO : -1;
             chrom = name;
         }
-        if (cid < 0) return;
+        if (cid == -1) return;
         const auto cell = cells.find(std::string_view(t3 + 1, static_cast<size_t>(b - t3 - 1)));
         if (cell == cells.end()) return;
         int64_t x = 0, y = 0;
         if (!parse_nonneg_i64(t1 + 1, t2, x) || !parse_nonneg_i64(t2 + 1, t3, y)) return;
-        const int64_t lim = std::min<int64_t>(len[cid], static_cast<int64_t>(INT32_MAX));
-        if (y > x && y <= lim) out.push_back({cid, static_cast<int32_t>(x), static_cast<int32_t>(y), cell->second});
+        if (cid == CID_EXCLUDED_MITO) {
+            if (y > x && y <= static_cast<int64_t>(INT32_MAX)) {
+                out.push_back({CID_EXCLUDED_MITO, x, y, cell->second});
+            }
+            return;
+        }
+        const int64_t lim = len[cid];
+        if (y > x && y <= lim) out.push_back({cid, x, y, cell->second});
     }
 
     template <class Take>
@@ -885,8 +1432,8 @@ struct TextReader {
 
 class BamReader {
 public:
-    BamReader(const NameMap& chroms, const int64_t* len, const char* tag, int32_t min_mapq)
-        : chroms_(chroms), len_(len), tag_(tag ? tag : ""), min_mapq_(min_mapq) {}
+    BamReader(const NameMap& chroms, const int64_t* len, const char* tag, int32_t min_mapq, bool tn5_shift = true, bool track_excluded_mito = true)
+        : chroms_(chroms), len_(len), tag_(tag ? tag : ""), min_mapq_(min_mapq), tn5_shift_(tn5_shift), track_excluded_mito_(track_excluded_mito) {}
 
     template <class Cell, class Take>
     size_t operator()(const char* d, size_t n, bool last, Cell cell, Take take) {
@@ -933,18 +1480,24 @@ private:
         at += 4;
         if (static_cast<uint64_t>(n_ref) * 9ULL > static_cast<uint64_t>(n - at)) return 0;
         std::vector<int32_t> cid;
+        std::vector<int64_t> rlen;
         cid.reserve(n_ref);
+        rlen.reserve(n_ref);
         for (uint32_t r = 0; r < n_ref; ++r) {
             if (n < at + 4) return 0;
             const uint32_t name = le32(d + at);
             if (name == 0 || name > 1048576u) throw std::runtime_error("damaged BAM header");
             if (n < at + 8 + static_cast<size_t>(name)) return 0;
             if (d[at + 4 + name - 1] != '\0') throw std::runtime_error("damaged BAM header");
-            const auto it = chroms_.find(std::string_view(d + at + 4, name - 1));
-            cid.push_back(it == chroms_.end() ? -1 : it->second);
+            const std::string_view rname(d + at + 4, name - 1);
+            const auto it = chroms_.find(rname);
+            if (it != chroms_.end()) cid.push_back(it->second);
+            else cid.push_back((track_excluded_mito_ && is_mito_name(rname)) ? CID_EXCLUDED_MITO : -1);
+            rlen.push_back(static_cast<int64_t>(le32(d + at + 4 + name)));
             at += 8 + static_cast<size_t>(name);
         }
         cid_ = std::move(cid);
+        ref_len_ = std::move(rlen);
         return at;
     }
 
@@ -954,12 +1507,18 @@ private:
         const int32_t ref = static_cast<int32_t>(le32(r));
         const int32_t next_ref = static_cast<int32_t>(le32(r + 20));
         const int32_t tlen = static_cast<int32_t>(le32(r + 28));
-        if (ref < 0 || next_ref != ref || static_cast<size_t>(ref) >= cid_.size() || cid_[ref] < 0 || tlen == 0) return false;
-        const int64_t s = static_cast<int32_t>(le32(r + (tlen > 0 ? 4 : 24)));
-        const int64_t e = s + std::abs(static_cast<int64_t>(tlen));
-        const int64_t lim = std::min<int64_t>(len_[cid_[ref]], static_cast<int64_t>(INT32_MAX));
+        if (ref < 0 || next_ref != ref || static_cast<size_t>(ref) >= cid_.size() || cid_[ref] == -1 || tlen == 0) return false;
+        int64_t s = static_cast<int32_t>(le32(r + (tlen > 0 ? 4 : 24)));
+        int64_t e = s + std::abs(static_cast<int64_t>(tlen));
+        if (tn5_shift_) {
+            s += 4;
+            e -= 5;
+        }
+        const int64_t lim = (cid_[ref] == CID_EXCLUDED_MITO)
+            ? ref_len_[static_cast<size_t>(ref)]
+            : len_[cid_[ref]];
         if (s < 0 || e <= s || e > lim) return false;
-        f = {cid_[ref], static_cast<int32_t>(s), static_cast<int32_t>(e), 0};
+        f = {cid_[ref], s, e, 0};
         if (tag_.empty()) { barcode = "BULK"; return true; }
         if (tag_.size() != 2) return false;
         const uint32_t l_rname = static_cast<uint32_t>(uint8_t(r[8]));
@@ -1025,8 +1584,11 @@ private:
     const int64_t* len_;
     std::string tag_;
     int32_t min_mapq_;
+    bool tn5_shift_ = true;
+    bool track_excluded_mito_ = true;
     bool header_ = false;
     std::vector<int32_t> cid_;
+    std::vector<int64_t> ref_len_;
     std::vector<size_t> record_;
 };
 
@@ -1034,18 +1596,54 @@ private:
 
 extern "C" {
 
-int64_t intaglio_stream_fragments_to_bins(
+int64_t intaglio_stream_fragments_to_bins_ex(
     const char* frag_path, const char* barcodes_flat, int32_t n_cells, const char* chroms_flat,
     const int64_t* chrom_lengths, const int64_t*, int32_t n_chroms, int32_t,
-    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions, const char* out_bin_dir
+    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions,
+    int64_t* cell_mito, int64_t* cell_nfr, int64_t* cell_mono, int32_t deduplicate,
+    const char* out_bin_dir
 ) {
     using namespace ingest;
     try {
         const NameMap cells = name_map(barcodes_flat, n_cells), chroms = name_map(chroms_flat, n_chroms);
-        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir);
+        auto mflags = mito_flags_for_chroms(chroms_flat, n_chroms);
+        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir,
+                          cell_mito, cell_nfr, cell_mono, std::move(mflags), deduplicate != 0, chrom_lengths);
         if (!sink.open()) return -2;
         const TextReader reader{cells, chroms, chrom_lengths};
         stream(frag_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, [&](const Frag& f) { sink.add(f); }); }, false);
+        return sink.finish();
+    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
+}
+
+int64_t intaglio_stream_fragments_to_bins(
+    const char* frag_path, const char* barcodes_flat, int32_t n_cells, const char* chroms_flat,
+    const int64_t* chrom_lengths, const int64_t* chrom_offsets, int32_t n_chroms, int32_t leaf_bp,
+    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions, const char* out_bin_dir
+) {
+    return intaglio_stream_fragments_to_bins_ex(
+        frag_path, barcodes_flat, n_cells, chroms_flat, chrom_lengths, chrom_offsets, n_chroms, leaf_bp,
+        len_hist_1024, cell_nfrag, cell_collisions, nullptr, nullptr, nullptr, 0, out_bin_dir
+    );
+}
+
+int64_t intaglio_stream_bam_to_bins_ex(
+    const char* bam_path, const char* tag, int32_t min_mapq, int32_t tn5_shift, int32_t deduplicate,
+    const char* barcodes_flat, int32_t n_cells,
+    const char* chroms_flat, const int64_t* chrom_lengths, int32_t n_chroms,
+    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions,
+    int64_t* cell_mito, int64_t* cell_nfr, int64_t* cell_mono, const char* out_bin_dir
+) {
+    using namespace ingest;
+    try {
+        const NameMap cells = name_map(barcodes_flat, n_cells), chroms = name_map(chroms_flat, n_chroms);
+        auto mflags = mito_flags_for_chroms(chroms_flat, n_chroms);
+        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir,
+                          cell_mito, cell_nfr, cell_mono, std::move(mflags), deduplicate != 0, chrom_lengths);
+        if (!sink.open()) return -2;
+        BamReader reader(chroms, chrom_lengths, tag, min_mapq, tn5_shift != 0);
+        const auto cell = [&](std::string_view b) { const auto it = cells.find(b); return it == cells.end() ? -1 : it->second; };
+        stream(bam_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, cell, [&](const Frag& f) { sink.add(f); }); }, true);
         return sink.finish();
     } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
 }
@@ -1055,16 +1653,10 @@ int64_t intaglio_stream_bam_to_bins(
     const char* chroms_flat, const int64_t* chrom_lengths, int32_t n_chroms,
     int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions, const char* out_bin_dir
 ) {
-    using namespace ingest;
-    try {
-        const NameMap cells = name_map(barcodes_flat, n_cells), chroms = name_map(chroms_flat, n_chroms);
-        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir);
-        if (!sink.open()) return -2;
-        BamReader reader(chroms, chrom_lengths, tag, min_mapq);
-        const auto cell = [&](std::string_view b) { const auto it = cells.find(b); return it == cells.end() ? -1 : it->second; };
-        stream(bam_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, cell, [&](const Frag& f) { sink.add(f); }); }, true);
-        return sink.finish();
-    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
+    return intaglio_stream_bam_to_bins_ex(
+        bam_path, tag, min_mapq, 1, 1, barcodes_flat, n_cells, chroms_flat, chrom_lengths, n_chroms,
+        len_hist_1024, cell_nfrag, cell_collisions, nullptr, nullptr, nullptr, out_bin_dir
+    );
 }
 
 int64_t intaglio_bam_barcodes(
@@ -1074,7 +1666,7 @@ int64_t intaglio_bam_barcodes(
     using namespace ingest;
     try {
         const NameMap chroms = name_map(chroms_flat, n_chroms);
-        BamReader reader(chroms, chrom_lengths, tag, min_mapq);
+        BamReader reader(chroms, chrom_lengths, tag, min_mapq, /*tn5_shift=*/false, /*track_excluded_mito=*/false);
 #ifdef _OPENMP
         std::vector<std::set<std::string, std::less<>>> found(static_cast<size_t>(omp_get_max_threads()));
         const auto mine = [&]() -> auto& { return found[static_cast<size_t>(omp_get_thread_num())]; };
@@ -1249,6 +1841,21 @@ void intaglio_count_lengths(const int32_t* start, const int32_t* end, const int3
     }
 }
 
+void intaglio_count_lengths_i64(const int64_t* start, const int64_t* end, const int32_t* row, const uint8_t* class_of, int64_t* table,
+                                int64_t n_frags, int64_t n_bins, int32_t longest, int32_t n_classes, int32_t reach, int32_t bin_bp) {
+    if (!start || !end || !row || !class_of || !table || n_frags <= 0 || n_bins <= 0 || bin_bp <= 0 || n_classes <= 0 || longest < 0 || reach < 0) return;
+    for (int64_t i = 0; i < n_frags; ++i) {
+        const int64_t first = std::clamp<int64_t>(start[i] / bin_bp, 0, n_bins - 1), last = std::clamp<int64_t>((end[i] - 1) / bin_bp, first, n_bins - 1);
+        const int64_t kind = class_of[std::clamp<int64_t>(end[i] - start[i], 0, static_cast<int64_t>(longest))];
+        const auto count = [&](int64_t from, int64_t to) {
+            for (int64_t c = std::max<int64_t>(from, 0); c <= std::min(to, n_bins - 1); ++c)
+                if (row[c] >= 0) ++table[row[c] * static_cast<int64_t>(n_classes) + kind];
+        };
+        count(first - reach, first + reach);
+        count(std::max(last - reach, first + reach + 1), last + reach);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Block-conditioned Huber-capped palindromic k-mer + Markov-1 Tn5 bias counter
 // ---------------------------------------------------------------------------
@@ -1257,37 +1864,39 @@ void intaglio_count_lengths(const int32_t* start, const int32_t* end, const int3
 // and accumulates weighted observed and background palindromic k-mer counts +
 // 21-bp position-specific dinucleotide counts.
 // Calling per chromosome enables exact leave-one-chromosome-out (total - chr_c)!
-int64_t intaglio_count_tn5_bias_chrom(
-    const int32_t* frags_3col,   // [n_frags * 3]: start, end, cell
-    int64_t n_frags,
-    const uint8_t* chrom_seq,    // length chrom_len
-    int64_t chrom_len,
-    int32_t block_bp,            // e.g. L_nuc (~168-200 bp)
-    int32_t k_core,              // e.g. 7 or 9 (odd k_core is strictly centered on cut x: [x-half_k..x+half_k])
-    int32_t shift_L,             // 0 for pre-shifted 10x fragments.tsv.gz, +4 for unshifted BAM BED
-    int32_t shift_R,             // 0 for pre-shifted 10x fragments.tsv.gz, -5 for unshifted BAM BED
-    double* obs_kmer,            // [4^k_core] weighted observed palindromic counts
-    double* bg_kmer,             // [4^k_core] weighted local-block expected denominator
-    double* obs_dinuc,           // [20 * 16] weighted observed 21-bp adjacent dinuc counts (pos -10..+9)
-    double* bg_dinuc             // [20 * 16] weighted expected 21-bp adjacent dinuc counts
-) {
-    if (chrom_seq == nullptr || chrom_len < 32 || n_frags <= 0) return 0;
-    const int32_t n_blocks = static_cast<int32_t>((chrom_len + block_bp - 1) / block_bp);
-    std::vector<int32_t> block_cnt(n_blocks, 0);
+} // extern "C"
 
-    // Collect valid +4 and -5 cut positions & count per block
-    std::vector<int32_t> cuts;
+template <typename CoordT>
+static int64_t count_tn5_bias_chrom_impl(
+    const CoordT* frags_3col,
+    int64_t n_frags,
+    const uint8_t* chrom_seq,
+    int64_t chrom_len,
+    int32_t block_bp,
+    int32_t k_core,
+    int32_t shift_L,
+    int32_t shift_R,
+    double* obs_kmer,
+    double* bg_kmer,
+    double* obs_dinuc,
+    double* bg_dinuc
+) {
+    if (chrom_seq == nullptr || chrom_len < 32 || n_frags <= 0 || block_bp <= 0) return 0;
+    const int64_t n_blocks = (chrom_len + static_cast<int64_t>(block_bp) - 1) / static_cast<int64_t>(block_bp);
+    std::vector<int32_t> block_cnt(static_cast<size_t>(n_blocks), 0);
+
+    std::vector<int64_t> cuts;
     cuts.reserve(static_cast<size_t>(n_frags) * 2);
     for (int64_t i = 0; i < n_frags; ++i) {
-        int32_t tL = frags_3col[3 * i] + shift_L;
-        int32_t tR = frags_3col[3 * i + 1] + shift_R;
+        const int64_t tL = static_cast<int64_t>(frags_3col[3 * i]) + static_cast<int64_t>(shift_L);
+        const int64_t tR = static_cast<int64_t>(frags_3col[3 * i + 1]) + static_cast<int64_t>(shift_R);
         if (tL >= 12 && tL + 12 < chrom_len) {
             cuts.push_back(tL);
-            block_cnt[tL / block_bp] += 1;
+            block_cnt[static_cast<size_t>(tL / block_bp)] += 1;
         }
         if (tR >= 12 && tR + 12 < chrom_len) {
             cuts.push_back(tR);
-            block_cnt[tR / block_bp] += 1;
+            block_cnt[static_cast<size_t>(tR / block_bp)] += 1;
         }
     }
     if (cuts.empty()) return 0;
@@ -1305,14 +1914,14 @@ int64_t intaglio_count_tn5_bias_chrom(
 
     // Per-block weight per cut: omega_W / Y_W = min(1.0, med_y / Y_W)
     // and total block weight omega_W = min(Y_W, med_y)
-    std::vector<double> cut_weight(n_blocks, 0.0);
-    std::vector<double> blk_weight(n_blocks, 0.0);
-    for (int32_t b = 0; b < n_blocks; ++b) {
-        if (block_cnt[b] > 0) {
-            double y = static_cast<double>(block_cnt[b]);
+    std::vector<double> cut_weight(static_cast<size_t>(n_blocks), 0.0);
+    std::vector<double> blk_weight(static_cast<size_t>(n_blocks), 0.0);
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        if (block_cnt[static_cast<size_t>(b)] > 0) {
+            double y = static_cast<double>(block_cnt[static_cast<size_t>(b)]);
             double ow = std::min(y, med_y);
-            blk_weight[b] = ow;
-            cut_weight[b] = ow / y;
+            blk_weight[static_cast<size_t>(b)] = ow;
+            cut_weight[static_cast<size_t>(b)] = ow / y;
         }
     }
 
@@ -1344,8 +1953,8 @@ int64_t intaglio_count_tn5_bias_chrom(
         #pragma omp for schedule(static)
 #endif
         for (int64_t i = 0; i < static_cast<int64_t>(cuts.size()); ++i) {
-            int32_t x = cuts[i];
-            double w = cut_weight[x / block_bp];
+            const int64_t x = cuts[static_cast<size_t>(i)];
+            const double w = cut_weight[static_cast<size_t>(x / block_bp)];
             // Central k-mer [x - half_k, x - half_k + k_core) (exact symmetric [x-h..x+h] for odd k)
             uint32_t code = 0;
             bool valid = true;
@@ -1392,8 +2001,8 @@ int64_t intaglio_count_tn5_bias_chrom(
 #ifdef _OPENMP
         #pragma omp for schedule(static)
 #endif
-        for (int32_t b = 0; b < n_blocks; ++b) {
-            double ow = blk_weight[b];
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            double ow = blk_weight[static_cast<size_t>(b)];
             if (ow <= 0.0) continue;
             int64_t s0 = std::max<int64_t>(12, static_cast<int64_t>(b) * block_bp);
             int64_t e0 = std::min<int64_t>(chrom_len - 12, static_cast<int64_t>(b + 1) * block_bp);
@@ -1496,6 +2105,30 @@ int64_t intaglio_count_tn5_bias_chrom(
         }
     }
     return static_cast<int64_t>(cuts.size());
+}
+
+extern "C" {
+
+int64_t intaglio_count_tn5_bias_chrom(
+    const int32_t* frags_3col, int64_t n_frags, const uint8_t* chrom_seq, int64_t chrom_len,
+    int32_t block_bp, int32_t k_core, int32_t shift_L, int32_t shift_R,
+    double* obs_kmer, double* bg_kmer, double* obs_dinuc, double* bg_dinuc
+) {
+    return count_tn5_bias_chrom_impl<int32_t>(
+        frags_3col, n_frags, chrom_seq, chrom_len, block_bp, k_core, shift_L, shift_R,
+        obs_kmer, bg_kmer, obs_dinuc, bg_dinuc
+    );
+}
+
+int64_t intaglio_count_tn5_bias_chrom_i64(
+    const int64_t* frags_3col, int64_t n_frags, const uint8_t* chrom_seq, int64_t chrom_len,
+    int32_t block_bp, int32_t k_core, int32_t shift_L, int32_t shift_R,
+    double* obs_kmer, double* bg_kmer, double* obs_dinuc, double* bg_dinuc
+) {
+    return count_tn5_bias_chrom_impl<int64_t>(
+        frags_3col, n_frags, chrom_seq, chrom_len, block_bp, k_core, shift_L, shift_R,
+        obs_kmer, bg_kmer, obs_dinuc, bg_dinuc
+    );
 }
 // ---------------------------------------------------------------------------
 // 6. Stage-1 Continuous Rivera-Walther / Duembgen-Spokoiny Binomial-GLR Scan
@@ -2618,6 +3251,121 @@ int64_t intaglio_dedup_frags_inplace(int32_t* frags, int64_t n_frags) {
         frags[base + 2u] = f.c;
     }
     return n_uniq;
+}
+
+int64_t intaglio_dedup_frags_inplace_i64(int64_t* frags, int64_t n_frags) {
+    if (n_frags <= 1) return n_frags;
+    struct Frag3_64 {
+        int64_t s, e, c;
+        bool operator<(const Frag3_64& o) const noexcept {
+            return (s != o.s) ? (s < o.s) : ((e != o.e) ? (e < o.e) : (c < o.c));
+        }
+        bool operator==(const Frag3_64& o) const noexcept {
+            return s == o.s && e == o.e && c == o.c;
+        }
+    };
+    std::vector<Frag3_64> buf(static_cast<size_t>(n_frags));
+    bool start_sorted = true;
+    for (int64_t i = 0; i < n_frags; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3u;
+        const int64_t s = frags[base];
+        buf[static_cast<size_t>(i)] = Frag3_64{s, frags[base + 1u], frags[base + 2u]};
+        if (i > 0 && s < buf[static_cast<size_t>(i - 1)].s) start_sorted = false;
+    }
+    if (start_sorted) {
+        for (size_t i = 0, n = buf.size(); i < n;) {
+            size_t j = i + 1;
+            const int64_t s0 = buf[i].s;
+            while (j < n && buf[j].s == s0) ++j;
+            if (j - i > 1) std::sort(buf.begin() + static_cast<std::ptrdiff_t>(i), buf.begin() + static_cast<std::ptrdiff_t>(j));
+            i = j;
+        }
+    } else {
+        std::sort(buf.begin(), buf.end());
+    }
+    auto end_it = std::unique(buf.begin(), buf.end());
+    const int64_t n_uniq = static_cast<int64_t>(end_it - buf.begin());
+    for (int64_t i = 0; i < n_uniq; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3u;
+        const Frag3_64& f = buf[static_cast<size_t>(i)];
+        frags[base] = f.s;
+        frags[base + 1u] = f.e;
+        frags[base + 2u] = f.c;
+    }
+    return n_uniq;
+}
+
+int64_t intaglio_shard_gc_and_bin_counts_i64(
+    const int64_t* frags_3col,
+    int64_t n_frags,
+    const uint8_t* chrom_seq,
+    int64_t chrom_len,
+    int32_t leaf_bp,
+    int64_t n_bins,
+    int32_t n_cells,
+    int64_t* bin_totals,
+    double* cell_gc_sums
+) {
+    if (!frags_3col || !bin_totals || n_frags <= 0 || leaf_bp <= 0 || n_bins <= 0) return 0;
+    const bool has_seq = (chrom_seq != nullptr && chrom_len > 0);
+    int n_threads = 1;
+#ifdef _OPENMP
+    n_threads = std::max(1, std::min<int>(omp_get_max_threads(), 16));
+#endif
+    std::vector<std::vector<int64_t>> tl_bins(static_cast<size_t>(n_threads), std::vector<int64_t>(static_cast<size_t>(n_bins), 0));
+    std::vector<std::vector<double>> tl_gc;
+    const bool want_gc = (has_seq && cell_gc_sums != nullptr && n_cells > 0);
+    if (want_gc) {
+        tl_gc.assign(static_cast<size_t>(n_threads), std::vector<double>(static_cast<size_t>(n_cells) * 4u, 0.0));
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(n_threads) if(n_threads > 1 && n_frags >= 4096)
+#endif
+    {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        auto& lb = tl_bins[static_cast<size_t>(tid)];
+        double* lgc = want_gc ? tl_gc[static_cast<size_t>(tid)].data() : nullptr;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t i = 0; i < n_frags; ++i) {
+            const int64_t s = frags_3col[3 * i];
+            const int64_t e = frags_3col[3 * i + 1];
+            const int64_t cell = frags_3col[3 * i + 2];
+            const int64_t mid = s + ((e - s) >> 1);
+            const int64_t b = mid / leaf_bp;
+            if (b >= 0 && b < n_bins) lb[static_cast<size_t>(b)] += 1;
+            if (lgc && cell >= 0 && cell < n_cells) {
+                const int64_t s0 = std::max<int64_t>(0, s);
+                const int64_t e0 = std::min<int64_t>(chrom_len, e);
+                if (e0 > s0) {
+                    int64_t gc = 0;
+                    for (int64_t p = s0; p < e0; ++p) {
+                        const uint8_t c = chrom_seq[p];
+                        if (c == 'G' || c == 'g' || c == 'C' || c == 'c') ++gc;
+                    }
+                    const double x = 2.0 * (static_cast<double>(gc) / static_cast<double>(e0 - s0)) - 1.0;
+                    double* dst = lgc + static_cast<size_t>(cell) * 4u;
+                    dst[0] += 1.0;
+                    dst[1] += x;
+                    dst[2] += 0.5 * (3.0 * x * x - 1.0);
+                    dst[3] += 0.5 * (5.0 * x * x * x - 3.0 * x);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < n_threads; ++t) {
+        const auto& lb = tl_bins[static_cast<size_t>(t)];
+        for (int64_t b = 0; b < n_bins; ++b) bin_totals[b] += lb[static_cast<size_t>(b)];
+        if (want_gc) {
+            const auto& lg = tl_gc[static_cast<size_t>(t)];
+            for (size_t j = 0; j < lg.size(); ++j) cell_gc_sums[j] += lg[j];
+        }
+    }
+    return n_frags;
 }
 
 // Hands memory that is no longer in use back to the system, where the C library would keep it for itself.

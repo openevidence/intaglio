@@ -295,7 +295,7 @@ int32_t intaglio_aligner_leaf_gc(
     }
 }
 
-char* intaglio_aligner_run(
+char* intaglio_aligner_run_ex(
     const char* index_path,
     const char* r1_flat,
     int32_t n_r1,
@@ -314,6 +314,7 @@ char* intaglio_aligner_run(
     int32_t exclude_organelle,
     int32_t strict_barcode_qc,
     int32_t threads,
+    const char* barcode_suffix,
     int64_t* out_len_hist_1024,
     char* err_512
 ) {
@@ -334,6 +335,7 @@ char* intaglio_aligner_run(
         cfg.exclude_organelle = (exclude_organelle != 0);
         cfg.strict_barcode_qc = (strict_barcode_qc != 0);
         cfg.threads = threads;
+        cfg.barcode_suffix = barcode_suffix ? std::string(barcode_suffix) : std::string("auto");
 
         auto sum = intaglio_aligner::run_atac_alignment(cfg);
         if (out_len_hist_1024) {
@@ -360,6 +362,14 @@ char* intaglio_aligner_run(
             write_bin("direct_cell_nfrag.bin", sum.direct_cell_nfrag.data(), sum.direct_cell_nfrag.size() * sizeof(uint64_t));
             write_bin("direct_cell_collisions.bin", sum.direct_cell_collisions.data(), sum.direct_cell_collisions.size() * sizeof(uint64_t));
             write_bin("direct_cell_gc_moments.bin", sum.direct_cell_gc_moments.data(), sum.direct_cell_gc_moments.size() * sizeof(double));
+            const size_t n_c = sum.direct_cell_nfrag.size();
+            std::vector<uint64_t> qc_tri(n_c * 3ULL, 0ULL);
+            for (size_t i = 0; i < n_c; ++i) {
+                qc_tri[i * 3ULL + 0ULL] = (i < sum.direct_cell_mito_nfrag.size()) ? sum.direct_cell_mito_nfrag[i] : 0ULL;
+                qc_tri[i * 3ULL + 1ULL] = (i < sum.direct_cell_nfr_nfrag.size()) ? sum.direct_cell_nfr_nfrag[i] : 0ULL;
+                qc_tri[i * 3ULL + 2ULL] = (i < sum.direct_cell_mono_nfrag.size()) ? sum.direct_cell_mono_nfrag[i] : 0ULL;
+            }
+            write_bin("direct_cell_qc_counts.bin", qc_tri.data(), qc_tri.size() * sizeof(uint64_t));
         }
 
         std::ostringstream os;
@@ -376,6 +386,11 @@ char* intaglio_aligner_run(
            << "\"n_unique_barcodes\":" << sum.n_unique_barcodes << ","
            << "\"mapping_rate\":" << (static_cast<double>(sum.mapped_pairs) / static_cast<double>(std::max<uint64_t>(1ULL, sum.total_pairs))) << ","
            << "\"dup_rate\":" << (static_cast<double>(sum.pcr_duplicates) / static_cast<double>(std::max<uint64_t>(1ULL, sum.mapped_pairs))) << ","
+           << "\"tbi_written\":" << (sum.tbi_written ? "true" : "false") << ","
+           << "\"out_fragments_tbi\":\"" << intaglio_aligner::json_escape(sum.out_fragments_tbi) << "\","
+           << "\"barcode_suffix\":\"" << intaglio_aligner::json_escape(sum.effective_barcode_suffix) << "\","
+           << "\"fastq_reader_mode\":\"" << intaglio_aligner::json_escape(sum.fastq_reader_mode) << "\","
+           << "\"phase_c_wave_buckets\":" << sum.phase_c_wave_buckets << ","
            << "\"organelle_contigs\":[";
         for (size_t i = 0; i < sum.organelle_contigs.size(); ++i) {
             if (i > 0) os << ",";
@@ -390,6 +405,36 @@ char* intaglio_aligner_run(
         if (err_512) std::snprintf(err_512, 512, "Unknown native aligner error");
         return nullptr;
     }
+}
+
+char* intaglio_aligner_run(
+    const char* index_path,
+    const char* r1_flat,
+    int32_t n_r1,
+    const char* r2_flat,
+    int32_t n_r2,
+    const char* cb_flat,
+    int32_t n_cb,
+    const char* out_fragments_path,
+    const char* direct_shard_dir,
+    const char* wl_paths_flat,
+    const char* wl_names_flat,
+    int32_t n_wls,
+    int32_t min_mapq,
+    int32_t max_insert,
+    int32_t tn5_shift,
+    int32_t exclude_organelle,
+    int32_t strict_barcode_qc,
+    int32_t threads,
+    int64_t* out_len_hist_1024,
+    char* err_512
+) {
+    return intaglio_aligner_run_ex(
+        index_path, r1_flat, n_r1, r2_flat, n_r2, cb_flat, n_cb,
+        out_fragments_path, direct_shard_dir, wl_paths_flat, wl_names_flat, n_wls,
+        min_mapq, max_insert, tn5_shift, exclude_organelle, strict_barcode_qc, threads,
+        "auto", out_len_hist_1024, err_512
+    );
 }
 
 } // extern "C"
