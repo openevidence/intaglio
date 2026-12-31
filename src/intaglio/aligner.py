@@ -232,6 +232,11 @@ def align_fastqs(
     strict_barcode_qc: bool = False,
     barcode_suffix: str = "auto",
     threads: int = 0,
+    save_chrm_pileup: Optional[PathLike] = None,
+    snp_bed: Optional[PathLike] = None,
+    save_snp_pileup: Optional[PathLike] = None,
+    sidecar_min_mapq: int = 20,
+    sidecar_min_baseq: int = 20,
 ) -> Dict[str, Any]:
     """Align paired-end scATAC, 10x Multiome, combinatorial ATAC, or bulk ATAC FASTQs directly to `fragments.tsv.gz`.
 
@@ -256,58 +261,130 @@ def align_fastqs(
     if out_fragments is not None:
         Path(out_fragments).parent.mkdir(parents=True, exist_ok=True)
 
+    if snp_bed is not None and save_snp_pileup is None:
+        if out_fragments is not None:
+            base_s = str(out_fragments)
+            for suf in (".tsv.gz", ".tsv", ".gz"):
+                if base_s.endswith(suf):
+                    base_s = base_s[: -len(suf)]
+                    break
+            save_snp_pileup = base_s + ".snp_pileup.zst"
+        else:
+            raise ValueError("save_snp_pileup must be provided when snp_bed is set and out_fragments is None.")
+    if save_snp_pileup is not None and snp_bed is None:
+        raise ValueError("snp_bed must be provided when save_snp_pileup is set.")
+    if int(sidecar_min_mapq) < 0 or int(sidecar_min_baseq) < 0:
+        raise ValueError("sidecar_min_mapq and sidecar_min_baseq must be >= 0.")
+
+    sc_tmp_dir: Optional[str] = None
+    chrm_raw: Optional[Path] = None
+    snp_raw: Optional[Path] = None
+    if save_chrm_pileup is not None or save_snp_pileup is not None:
+        sc_tmp_dir = tempfile.mkdtemp(prefix="intaglio_sidecar_")
+        if save_chrm_pileup is not None:
+            Path(save_chrm_pileup).parent.mkdir(parents=True, exist_ok=True)
+            chrm_raw = Path(sc_tmp_dir) / "chrm.raw"
+        if save_snp_pileup is not None:
+            Path(save_snp_pileup).parent.mkdir(parents=True, exist_ok=True)
+            snp_raw = Path(sc_tmp_dir) / "snp.raw"
+
     len_hist = np.zeros(1024, dtype=np.int64)
     err = ctypes.create_string_buffer(512)
     sfx_bytes = ("" if barcode_suffix is None else str(barcode_suffix)).encode("utf-8")
-    if hasattr(lib, "intaglio_aligner_run_ex"):
-        ptr = lib.intaglio_aligner_run_ex(
-            os.fsencode(str(index_path)),
-            _pack_nul(r1_list),
-            ctypes.c_int32(len(r1_list)),
-            _pack_nul(r2_list),
-            ctypes.c_int32(len(r2_list)),
-            _pack_nul(cb_list),
-            ctypes.c_int32(len(cb_list)),
-            os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
-            b"",
-            _pack_nul(wl_paths),
-            _pack_nul(wl_names),
-            ctypes.c_int32(len(wl_paths)),
-            ctypes.c_int32(int(min_mapq)),
-            ctypes.c_int32(int(max_insert)),
-            ctypes.c_int32(1 if tn5_shift else 0),
-            ctypes.c_int32(1 if exclude_organelle else 0),
-            ctypes.c_int32(1 if strict_barcode_qc else 0),
-            ctypes.c_int32(int(threads)),
-            sfx_bytes,
-            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            err,
-        )
-    else:
-        ptr = lib.intaglio_aligner_run(
-            os.fsencode(str(index_path)),
-            _pack_nul(r1_list),
-            ctypes.c_int32(len(r1_list)),
-            _pack_nul(r2_list),
-            ctypes.c_int32(len(r2_list)),
-            _pack_nul(cb_list),
-            ctypes.c_int32(len(cb_list)),
-            os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
-            b"",
-            _pack_nul(wl_paths),
-            _pack_nul(wl_names),
-            ctypes.c_int32(len(wl_paths)),
-            ctypes.c_int32(int(min_mapq)),
-            ctypes.c_int32(int(max_insert)),
-            ctypes.c_int32(1 if tn5_shift else 0),
-            ctypes.c_int32(1 if exclude_organelle else 0),
-            ctypes.c_int32(1 if strict_barcode_qc else 0),
-            ctypes.c_int32(int(threads)),
-            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            err,
-        )
+    try:
+        if hasattr(lib, "intaglio_aligner_run_sc"):
+            ptr = lib.intaglio_aligner_run_sc(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                b"",
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                sfx_bytes,
+                os.fsencode(str(chrm_raw)) if chrm_raw is not None else b"",
+                os.fsencode(str(snp_bed)) if snp_bed is not None else b"",
+                os.fsencode(str(snp_raw)) if snp_raw is not None else b"",
+                ctypes.c_int32(int(sidecar_min_mapq)),
+                ctypes.c_int32(int(sidecar_min_baseq)),
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
+        elif hasattr(lib, "intaglio_aligner_run_ex"):
+            if save_chrm_pileup is not None or save_snp_pileup is not None:
+                raise RuntimeError("Loaded native library predates sidecar pileup support; rebuild native core.")
+            ptr = lib.intaglio_aligner_run_ex(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                b"",
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                sfx_bytes,
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
+        else:
+            if save_chrm_pileup is not None or save_snp_pileup is not None:
+                raise RuntimeError("Loaded native library predates sidecar pileup support; rebuild native core.")
+            ptr = lib.intaglio_aligner_run(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                b"",
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
+        meta = _consume_json_ptr(lib, ptr, err)
+        if chrm_raw is not None and save_chrm_pileup is not None:
+            from ._sidecar import finalize_sidecar_file
+            meta["chrm_pileup_bytes"] = int(finalize_sidecar_file(chrm_raw, save_chrm_pileup, kind="chrm"))
+            meta["chrm_pileup_path"] = str(save_chrm_pileup)
+        if snp_raw is not None and save_snp_pileup is not None:
+            from ._sidecar import finalize_sidecar_file
+            meta["snp_pileup_bytes"] = int(finalize_sidecar_file(snp_raw, save_snp_pileup, kind="snp"))
+            meta["snp_pileup_path"] = str(save_snp_pileup)
+    finally:
+        if sc_tmp_dir is not None:
+            shutil.rmtree(sc_tmp_dir, ignore_errors=True)
     from . import __version__ as _tool_version
-    meta = _consume_json_ptr(lib, ptr, err)
     meta["len_hist"] = len_hist
     meta["provenance"] = build_alignment_provenance(
         tool_version=_tool_version,
@@ -353,6 +430,11 @@ def from_fastqs(
     tss_df: Optional[Any] = None,
     elements_df: Optional[Any] = None,
     threads: int = 0,
+    save_chrm_pileup: Optional[PathLike] = None,
+    snp_bed: Optional[PathLike] = None,
+    save_snp_pileup: Optional[PathLike] = None,
+    sidecar_min_mapq: int = 20,
+    sidecar_min_baseq: int = 20,
 ) -> ChromatinDataset:
     """Zero-copy direct streaming from raw FASTQs into a full-fidelity INTAGLIO `ChromatinDataset`.
 
@@ -389,11 +471,60 @@ def from_fastqs(
     # Native C++20 direct shards adapt automatically to int32 (<=2.14 Gb) or SHARD64_MAGIC int64 (>2.15 Gb)
     # while preserving exact per-cell organelle QC counts even when exclude_organelle=True.
 
+    if snp_bed is not None and save_snp_pileup is None:
+        raise ValueError("save_snp_pileup must be provided when snp_bed is set in from_fastqs().")
+    if save_snp_pileup is not None and snp_bed is None:
+        raise ValueError("snp_bed must be provided when save_snp_pileup is set.")
+    if int(sidecar_min_mapq) < 0 or int(sidecar_min_baseq) < 0:
+        raise ValueError("sidecar_min_mapq and sidecar_min_baseq must be non-negative.")
+    sc_tmp_dir: Optional[str] = None
+    chrm_raw: Optional[Path] = None
+    snp_raw: Optional[Path] = None
+    if save_chrm_pileup is not None or save_snp_pileup is not None:
+        sc_tmp_dir = tempfile.mkdtemp(prefix="intaglio_sidecar_")
+        if save_chrm_pileup is not None:
+            Path(save_chrm_pileup).parent.mkdir(parents=True, exist_ok=True)
+            chrm_raw = Path(sc_tmp_dir) / "chrm.raw"
+        if save_snp_pileup is not None:
+            Path(save_snp_pileup).parent.mkdir(parents=True, exist_ok=True)
+            snp_raw = Path(sc_tmp_dir) / "snp.raw"
+
     len_hist = np.zeros(1024, dtype=np.int64)
     err = ctypes.create_string_buffer(512)
     try:
         sfx_bytes = ("" if barcode_suffix is None else str(barcode_suffix)).encode("utf-8")
-        if hasattr(lib, "intaglio_aligner_run_ex"):
+        if hasattr(lib, "intaglio_aligner_run_sc"):
+            ptr = lib.intaglio_aligner_run_sc(
+                os.fsencode(str(index_path)),
+                _pack_nul(r1_list),
+                ctypes.c_int32(len(r1_list)),
+                _pack_nul(r2_list),
+                ctypes.c_int32(len(r2_list)),
+                _pack_nul(cb_list),
+                ctypes.c_int32(len(cb_list)),
+                os.fsencode(str(out_fragments)) if out_fragments is not None else b"",
+                os.fsencode(shard_dir_str),
+                _pack_nul(wl_paths),
+                _pack_nul(wl_names),
+                ctypes.c_int32(len(wl_paths)),
+                ctypes.c_int32(int(min_mapq)),
+                ctypes.c_int32(int(max_insert)),
+                ctypes.c_int32(1 if tn5_shift else 0),
+                ctypes.c_int32(1 if exclude_organelle else 0),
+                ctypes.c_int32(1 if strict_barcode_qc else 0),
+                ctypes.c_int32(int(threads)),
+                sfx_bytes,
+                os.fsencode(str(chrm_raw)) if chrm_raw is not None else b"",
+                os.fsencode(str(snp_bed)) if snp_bed is not None else b"",
+                os.fsencode(str(snp_raw)) if snp_raw is not None else b"",
+                ctypes.c_int32(int(sidecar_min_mapq)),
+                ctypes.c_int32(int(sidecar_min_baseq)),
+                len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                err,
+            )
+        elif hasattr(lib, "intaglio_aligner_run_ex"):
+            if save_chrm_pileup is not None or save_snp_pileup is not None:
+                raise RuntimeError("Loaded native library predates sidecar pileup support; rebuild native core.")
             ptr = lib.intaglio_aligner_run_ex(
                 os.fsencode(str(index_path)),
                 _pack_nul(r1_list),
@@ -441,6 +572,17 @@ def from_fastqs(
                 err,
             )
         meta = _consume_json_ptr(lib, ptr, err)
+        if chrm_raw is not None and save_chrm_pileup is not None:
+            from ._sidecar import finalize_sidecar_file
+            meta["chrm_pileup_bytes"] = int(finalize_sidecar_file(chrm_raw, save_chrm_pileup, kind="chrm"))
+            meta["chrm_pileup_path"] = str(save_chrm_pileup)
+        if snp_raw is not None and save_snp_pileup is not None:
+            from ._sidecar import finalize_sidecar_file
+            meta["snp_pileup_bytes"] = int(finalize_sidecar_file(snp_raw, save_snp_pileup, kind="snp"))
+            meta["snp_pileup_path"] = str(save_snp_pileup)
+        if sc_tmp_dir is not None:
+            shutil.rmtree(sc_tmp_dir, ignore_errors=True)
+            sc_tmp_dir = None
         if role_info is not None:
             meta["stream_roles"] = role_info
 
@@ -637,6 +779,8 @@ def from_fastqs(
             ds.to_compact_store(store_dir=store_dir, build_csc=True)
         return ds
     except Exception:
+        if sc_tmp_dir is not None:
+            shutil.rmtree(sc_tmp_dir, ignore_errors=True)
         if temp_shard_owned:
             shutil.rmtree(shard_dir_str, ignore_errors=True)
         raise

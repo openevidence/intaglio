@@ -177,6 +177,8 @@ def parse_meme_motifs(
                 )
         else:
             i += 1
+    if not motifs:
+        raise ValueError(f"No valid MEME motifs found in {meme_path!r} (expected MEME format with 'MOTIF' and 'letter-probability matrix:').")
     return motifs
 
 

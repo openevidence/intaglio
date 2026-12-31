@@ -43,7 +43,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build precompiled C++20 wheels (Linux & macOS)
+      - name: Install Homebrew libomp on macOS for multi-threaded OpenMP wheels
+        if: runner.os == 'macOS'
+        run: brew install libomp
+      - name: Build & smoke-test precompiled C++20/OpenMP wheels (Linux & macOS)
         uses: pypa/cibuildwheel@v2.23.3
         env:
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-*"
@@ -53,9 +56,10 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_ENVIRONMENT: "INTAGLIO_BUNDLE_NATIVE=1"
-          CIBW_ENVIRONMENT_MACOS: "INTAGLIO_BUNDLE_NATIVE=1 MACOSX_DEPLOYMENT_TARGET=15.0"
+          CIBW_ENVIRONMENT_MACOS: "INTAGLIO_BUNDLE_NATIVE=1 MACOSX_DEPLOYMENT_TARGET=12.0"
           CIBW_BEFORE_BUILD_LINUX: "g++ -O3 -ffp-contract=off -std=c++20 -fopenmp -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so && strip --strip-unneeded src/intaglio/libintaglio_core.so"
-          CIBW_BEFORE_BUILD_MACOS: "clang++ -O3 -ffp-contract=off -std=c++20 -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so"
+          CIBW_BEFORE_BUILD_MACOS: "OMP_PREFIX=$(brew --prefix libomp) && clang++ -O3 -ffp-contract=off -std=c++20 -Xpreprocessor -fopenmp -I${OMP_PREFIX}/include -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -L${OMP_PREFIX}/lib -lomp -lz -o src/intaglio/libintaglio_core.so && strip -x src/intaglio/libintaglio_core.so"
+          CIBW_TEST_COMMAND: "python {project}/benchmarks/reproduce_public.py && python -c \"import os, intaglio; from intaglio._native import get_native_lib; lib = get_native_lib(False); assert lib is not None; nt = int(lib.intaglio_aj2_threads()); print('WHEEL_OK version=', intaglio.__version__, 'omp_threads=', nt); assert nt > 1 or (os.cpu_count() or 1) <= 1\""
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.label }}

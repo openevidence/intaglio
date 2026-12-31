@@ -174,6 +174,11 @@ class Intaglio:
         tss_df: Optional[pd.DataFrame] = None,
         elements_df: Optional[pd.DataFrame] = None,
         threads: int = 0,
+        save_chrm_pileup: Optional[Union[str, Path]] = None,
+        snp_bed: Optional[Union[str, Path]] = None,
+        save_snp_pileup: Optional[Union[str, Path]] = None,
+        sidecar_min_mapq: int = 20,
+        sidecar_min_baseq: int = 20,
     ) -> ChromatinDataset:
         """Align raw scATAC/Multiome/bulk FASTQs directly into a ChromatinDataset with zero intermediate disk round-trip."""
         self.embedding_model = None
@@ -199,6 +204,11 @@ class Intaglio:
             tss_df=tss_df,
             elements_df=elements_df,
             threads=threads,
+            save_chrm_pileup=save_chrm_pileup,
+            snp_bed=snp_bed,
+            save_snp_pileup=save_snp_pileup,
+            sidecar_min_mapq=sidecar_min_mapq,
+            sidecar_min_baseq=sidecar_min_baseq,
         )
         return self.dataset
 

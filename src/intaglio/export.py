@@ -20,7 +20,23 @@ from .tn5_bias import Tn5BiasModel
 PathLike = Union[str, Path]
 
 
+class _StdoutTextWrapper:
+    def __init__(self):
+        import sys as _sys
+        self._out = _sys.stdout
+    def write(self, s: str) -> int:
+        return self._out.write(s)
+    def flush(self) -> None:
+        self._out.flush()
+    def __enter__(self):
+        return self
+    def __exit__(self, *args) -> None:
+        self._out.flush()
+
+
 def _open_text_out(path: PathLike):
+    if str(path) == "-":
+        return _StdoutTextWrapper()
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     if str(p).lower().endswith(".gz"):
@@ -82,9 +98,9 @@ def export_narrowpeak(
             fe = float(getattr(row, "fold_enrichment", 1.0)) if has_fe else 1.0
             if not math.isfinite(fe) or fe < 0.0:
                 fe = 0.0
-            z_val = float(getattr(row, "z_glr", getattr(row, "score", 0.0))) if (has_z or has_sc) else 0.0
+            z_val = float(getattr(row, "score", getattr(row, "z_glr", 0.0))) if (has_sc or has_z) else 0.0
             if math.isfinite(z_val):
-                neg_log10_p = max(0.0, float(-norm.logsf(z_val) / ln10))
+                neg_log10_p = min(300.0, max(0.0, float(-norm.logsf(z_val) / ln10)))
             else:
                 neg_log10_p = 0.0
             if has_q:
@@ -210,6 +226,8 @@ def _rle_bedgraph_intervals(
     if st.size > 1 and (np.any(st[1:] < st[:-1]) or np.any((st[1:] == st[:-1]) & (en[1:] < en[:-1]))):
         ord_i = np.lexsort((en, st))
         st, en, vl = st[ord_i], en[ord_i], vl[ord_i]
+    if st.size > 1 and np.any(st[1:] < en[:-1]):
+        raise ValueError("Overlapping intervals are not valid in UCSC bedGraph/bigWig tracks.")
     # Merge adjacent intervals with equal start==prev_end and equal float32 value
     if st.size == 1:
         return st, en, vl
@@ -534,6 +552,11 @@ def export_bigwig(
     path: PathLike,
 ) -> Path:
     """Export sorted non-overlapping intervals to a standard UCSC bigWig (`.bw`) file."""
+    for cname, clen in chrom_lengths.items():
+        if int(clen) < 0 or int(clen) > 0xFFFFFFFF:
+            raise ValueError(
+                f"Chromosome {cname!r} length {int(clen)} exceeds UCSC bigWig v4 uint32 limit (4,294,967,295 bp); use bedGraph for >4.29 Gb chromosomes."
+            )
     return _write_bigwig_pure_python(intervals_by_chrom, chrom_lengths, path)
 
 
@@ -560,7 +583,7 @@ def export_tn5_tracks(
     if dataset.fasta_path is None:
         raise ValueError("export_tn5_tracks() requires dataset.fasta_path for Tn5 sequence propensity scoring.")
 
-    import pyfaidx
+    from ._fasta import open_fasta
     from scipy.ndimage import uniform_filter1d
 
     prefix = Path(out_prefix)
@@ -576,7 +599,7 @@ def export_tn5_tracks(
     corr_map: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     chrom_lens_out: Dict[str, int] = {}
 
-    with pyfaidx.Fasta(str(dataset.fasta_path)) as fa:
+    with open_fasta(str(dataset.fasta_path), sequence_always_upper=False) as fa:
         for cname in target_chroms:
             cid = chr_to_cid.get(cname)
             if cid is None or cname not in fa:

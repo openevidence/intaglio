@@ -433,8 +433,10 @@ def _ingest_fragments_python_fallback(
     elements_df: Optional[pd.DataFrame] = None,
 ) -> ChromatinDataset:
     """Pure-Python gzip fallback for ingest_fragments when no C++20 compiler/shared library is available."""
-    from .io import is_mito_chrom
+    from .io import is_mito_chrom, load_chrom_sizes
     from .qc import build_initial_cell_qc, compute_cell_qc
+    if isinstance(chrom_sizes, (str, os.PathLike)):
+        chrom_sizes = load_chrom_sizes(chrom_sizes, canonical_only=False)
 
     warnings.warn(
         "INTAGLIO native C++20 core unavailable; running pure-Python fragment ingestion fallback.",
@@ -466,6 +468,14 @@ def _ingest_fragments_python_fallback(
             parts = line.rstrip("\r\n").split("\t")
             if len(parts) < 4:
                 continue
+            if len(parts) >= 5:
+                c5 = parts[4].strip()
+                try:
+                    v5 = float(c5)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid fragment count in column 5: {parts[4]!r}.") from exc
+                if not np.isfinite(v5) or v5 <= 0.0:
+                    raise ValueError(f"Invalid fragment count in column 5: {parts[4]!r} (must be finite and > 0).")
             ch_name = parts[0]
             cid = chr_map.get(ch_name)
             cell = bc_map.get(parts[3])
@@ -565,8 +575,8 @@ def _ingest_fragments_python_fallback(
 
     fa = None
     if fasta_path is not None:
-        import pyfaidx
-        fa = pyfaidx.Fasta(str(fasta_path))
+        from ._fasta import open_fasta
+        fa = open_fasta(str(fasta_path), sequence_always_upper=False)
 
     csr_blocks, leaf_cids, leaf_starts, leaf_widths, leaf_gcs = [], [], [], [], []
     for cid, cname in enumerate(chrom_list):
@@ -693,6 +703,7 @@ _INGEST_ERRORS = {
     -3: "the file is damaged or truncated",
     -4: "cannot write or read back the fragment shards",
     -5: "unordered input needs a shard directory",
+    -6: "invalid fragment count in column 5 (must be a positive number)",
 }
 
 
@@ -716,8 +727,10 @@ def ingest_fragments(
     Pass `tss_df` and/or `elements_df` to populate `dataset.cell_qc['tss_enrichment']` and `dataset.cell_qc['frip']`
     immediately alongside `n_frags`, `mito_fraction`, and `nucleosome_signal`.
     """
-    from .io import is_mito_chrom
+    from .io import is_mito_chrom, load_chrom_sizes
     from .qc import build_initial_cell_qc, compute_cell_qc
+    if isinstance(chrom_sizes, (str, os.PathLike)):
+        chrom_sizes = load_chrom_sizes(chrom_sizes, canonical_only=False)
 
     # Adaptive header-flagged int32 (<=2.14 Gb) / int64 (>2.15 Gb) shards stream mega-chromosomes natively in C++20
 
@@ -811,8 +824,8 @@ def ingest_fragments(
 
     fa = None
     if fasta_path is not None:
-        import pyfaidx
-        fa = pyfaidx.Fasta(str(fasta_path))
+        from ._fasta import open_fasta
+        fa = open_fasta(str(fasta_path), sequence_always_upper=False)
 
     cell_gc_sums = np.zeros((n_cells, 4), dtype=np.float64) if fa is not None else None
     leaf_chrom_list, leaf_start_list, leaf_gc_list, csr_blocks = [], [], [], []
@@ -1592,7 +1605,7 @@ def from_anndata(
     adata_or_path,
     batch_key: Optional[str] = None,
     gc_key: Optional[str] = None,
-    min_leaf_count: int = 2,
+    min_leaf_count: Optional[int] = None,
     store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
     """Import a SnapATAC2 / Muon / Scanpy AnnData, `.h5ad` path, or `.pbx` path/URL into a ChromatinDataset."""
@@ -1601,7 +1614,7 @@ def from_anndata(
         return from_pbx(
             adata_or_path,
             batch_key=batch_key,
-            min_leaf_count=min_leaf_count,
+            min_leaf_count=2 if min_leaf_count is None else int(min_leaf_count),
             store_dir=store_dir,
         )
     if isinstance(adata_or_path, (str, Path)):
@@ -1609,6 +1622,8 @@ def from_anndata(
         adata = ad.read_h5ad(str(adata_or_path))
     else:
         adata = adata_or_path
+    if min_leaf_count is None:
+        min_leaf_count = 1 if (hasattr(adata, "uns") and "intaglio_physics" in adata.uns) else 2
 
     var = adata.var
     if {"chrom", "start", "end"}.issubset(var.columns):
@@ -1760,7 +1775,8 @@ def read_chrom_sequence(fa, chrom: str, length: int) -> bytes:
     n_req = int(length)
     if n_req <= 0:
         return b""
-    if getattr(fa.faidx, "_bgzf", False):
+    faidx = getattr(fa, "faidx", None)
+    if faidx is None or getattr(faidx, "_bgzf", False):
         return str(fa[chrom][:n_req]).encode("ascii")
     try:
         rec = fa.faidx.index[chrom]
@@ -1860,7 +1876,9 @@ def from_bam(
     BAM calibration). Pass ``tn5_shift=True`` explicitly to apply the canonical Tn5 ``+4 / -5`` shift matching
     ``from_fastqs()`` and 10x Cell Ranger ATAC ``fragments.tsv.gz`` bit-for-bit.
     """
-    from .io import is_mito_chrom
+    from .io import is_mito_chrom, load_chrom_sizes
+    if isinstance(chrom_sizes, (str, os.PathLike)):
+        chrom_sizes = load_chrom_sizes(chrom_sizes, canonical_only=False)
 
     if barcode_tag is not None and len(barcode_tag) != 2:
         raise ValueError(f"SAM/BAM barcode_tag must be a 2-character tag or None, got {barcode_tag!r}.")

@@ -457,9 +457,9 @@ def fit_tn5_bias_model(
     if lib is None or dataset.shard_dir is None or fa_path is None:
         raise ValueError("fit_tn5_bias_model requires fragment shards, FASTA path, and native core.")
 
-    import pyfaidx
+    from ._fasta import open_fasta
     from .fragments import infer_fragment_physics as _infer_phys_tn5
-    fa = pyfaidx.Fasta(str(fa_path))
+    fa = open_fasta(str(fa_path), sequence_always_upper=False)
     n_chroms_all = len(dataset.chroms)
     dedup_len_hist = np.zeros(1024, dtype=np.int64)
     for cid_h, cname_h in enumerate(dataset.chroms):

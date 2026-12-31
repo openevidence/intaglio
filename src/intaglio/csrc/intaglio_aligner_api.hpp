@@ -295,7 +295,7 @@ int32_t intaglio_aligner_leaf_gc(
     }
 }
 
-char* intaglio_aligner_run_ex(
+char* intaglio_aligner_run_sc(
     const char* index_path,
     const char* r1_flat,
     int32_t n_r1,
@@ -315,6 +315,11 @@ char* intaglio_aligner_run_ex(
     int32_t strict_barcode_qc,
     int32_t threads,
     const char* barcode_suffix,
+    const char* chrm_pileup_raw_path,
+    const char* snp_bed_path,
+    const char* snp_pileup_raw_path,
+    int32_t sidecar_min_mapq,
+    int32_t sidecar_min_baseq,
     int64_t* out_len_hist_1024,
     char* err_512
 ) {
@@ -336,6 +341,11 @@ char* intaglio_aligner_run_ex(
         cfg.strict_barcode_qc = (strict_barcode_qc != 0);
         cfg.threads = threads;
         cfg.barcode_suffix = barcode_suffix ? std::string(barcode_suffix) : std::string("auto");
+        cfg.chrm_pileup_raw_path = chrm_pileup_raw_path ? std::string(chrm_pileup_raw_path) : std::string();
+        cfg.snp_bed_path = snp_bed_path ? std::string(snp_bed_path) : std::string();
+        cfg.snp_pileup_raw_path = snp_pileup_raw_path ? std::string(snp_pileup_raw_path) : std::string();
+        cfg.sidecar_min_mapq = (sidecar_min_mapq >= 0) ? sidecar_min_mapq : 20;
+        cfg.sidecar_min_baseq = (sidecar_min_baseq >= 0) ? sidecar_min_baseq : 20;
 
         auto sum = intaglio_aligner::run_atac_alignment(cfg);
         if (out_len_hist_1024) {
@@ -391,6 +401,14 @@ char* intaglio_aligner_run_ex(
            << "\"barcode_suffix\":\"" << intaglio_aligner::json_escape(sum.effective_barcode_suffix) << "\","
            << "\"fastq_reader_mode\":\"" << intaglio_aligner::json_escape(sum.fastq_reader_mode) << "\","
            << "\"phase_c_wave_buckets\":" << sum.phase_c_wave_buckets << ","
+           << "\"chrm_pileup_reads\":" << sum.chrm_stats.n_reads_captured << ","
+           << "\"chrm_pileup_unique_frags\":" << sum.chrm_stats.n_unique_frags << ","
+           << "\"chrm_pileup_entries\":" << sum.chrm_stats.n_entries << ","
+           << "\"chrm_pileup_barcodes\":" << sum.chrm_stats.n_barcodes << ","
+           << "\"snp_pileup_sites\":" << sum.snp_stats.n_sites << ","
+           << "\"snp_pileup_obs\":" << sum.snp_stats.n_obs_dedup << ","
+           << "\"snp_pileup_entries\":" << sum.snp_stats.n_entries << ","
+           << "\"snp_pileup_barcodes\":" << sum.snp_stats.n_barcodes << ","
            << "\"organelle_contigs\":[";
         for (size_t i = 0; i < sum.organelle_contigs.size(); ++i) {
             if (i > 0) os << ",";
@@ -405,6 +423,37 @@ char* intaglio_aligner_run_ex(
         if (err_512) std::snprintf(err_512, 512, "Unknown native aligner error");
         return nullptr;
     }
+}
+
+char* intaglio_aligner_run_ex(
+    const char* index_path,
+    const char* r1_flat,
+    int32_t n_r1,
+    const char* r2_flat,
+    int32_t n_r2,
+    const char* cb_flat,
+    int32_t n_cb,
+    const char* out_fragments_path,
+    const char* direct_shard_dir,
+    const char* wl_paths_flat,
+    const char* wl_names_flat,
+    int32_t n_wls,
+    int32_t min_mapq,
+    int32_t max_insert,
+    int32_t tn5_shift,
+    int32_t exclude_organelle,
+    int32_t strict_barcode_qc,
+    int32_t threads,
+    const char* barcode_suffix,
+    int64_t* out_len_hist_1024,
+    char* err_512
+) {
+    return intaglio_aligner_run_sc(
+        index_path, r1_flat, n_r1, r2_flat, n_r2, cb_flat, n_cb,
+        out_fragments_path, direct_shard_dir, wl_paths_flat, wl_names_flat, n_wls,
+        min_mapq, max_insert, tn5_shift, exclude_organelle, strict_barcode_qc, threads,
+        barcode_suffix, nullptr, nullptr, nullptr, 20, 20, out_len_hist_1024, err_512
+    );
 }
 
 char* intaglio_aligner_run(

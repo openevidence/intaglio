@@ -526,7 +526,7 @@ def footprint_tfs(
     open_places = call_accessible_elements(dataset, cell_mask, alpha)
     open_places = open_places[open_places["significant"]]
 
-    import pyfaidx
+    from ._fasta import open_fasta
 
     emp_gc = _dataset_empirical_gc(dataset)
     motifs_canon = [_canonical_motif(m) for m in motifs]
@@ -586,7 +586,7 @@ def footprint_tfs(
 
     target_chroms = list(chroms) if chroms is not None else list(dataset.chroms)
     frames = []
-    with pyfaidx.Fasta(str(dataset.fasta_path)) as fa:
+    with open_fasta(str(dataset.fasta_path)) as fa:
         for radius, panel in panels.items():
             sites_df = _measure_panel(
                 dataset, tn5_model, cell_mask, open_places, target_chroms, alpha, lib, fa,
@@ -1487,8 +1487,8 @@ def build_leaf_motif_matrices(
     fa_path = fasta_path or dataset.fasta_path
     if fa_path is None:
         raise ValueError("build_leaf_motif_matrices requires a reference FASTA path.")
-    import pyfaidx
-    fa = pyfaidx.Fasta(str(fa_path))
+    from ._fasta import open_fasta
+    fa = open_fasta(str(fa_path))
 
     emp_gc = _dataset_empirical_gc(dataset)
     use_emp_gc = calibrate_to_genome_gc and abs(emp_gc - 0.5) > 0.01

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. MIT License.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -1168,6 +1169,7 @@ private:
 };
 
 struct OpenError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct BadCol5Error : std::runtime_error { using std::runtime_error::runtime_error; };
 
 static inline uint32_t le16(const char* p) { return uint8_t(p[0]) | (uint32_t(uint8_t(p[1])) << 8); }
 static inline uint32_t le32(const char* p) { return le16(p) | (le16(p + 2) << 16); }
@@ -1360,12 +1362,26 @@ static void parse_in_order(size_t n, Parse parse, Take take) {
     const size_t parts = std::min<size_t>(n, 1);
 #endif
     std::vector<std::vector<Frag>> found(parts);
+    std::exception_ptr err = nullptr;
+    std::atomic<bool> has_err{false};
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic)
 #endif
     for (size_t p = 0; p < parts; ++p) {
-        parse((n * p) / parts, (n * (p + 1)) / parts, found[p]);
+        if (has_err.load(std::memory_order_relaxed)) continue;
+        try {
+            parse((n * p) / parts, (n * (p + 1)) / parts, found[p]);
+        } catch (...) {
+#ifdef _OPENMP
+            #pragma omp critical
+#endif
+            {
+                if (!err) err = std::current_exception();
+                has_err.store(true, std::memory_order_relaxed);
+            }
+        }
     }
+    if (err) std::rethrow_exception(err);
     for (const auto& part : found) for (const Frag& f : part) take(f);
 }
 
@@ -1383,6 +1399,23 @@ struct TextReader {
         const char* t4 = tab(t3 + 1);
         const char* b = t4 ? t4 : e;
         if (b > t3 + 1 && b[-1] == '\r') --b;
+        if (t4) {
+            const char* c5_s = t4 + 1;
+            const char* t5 = tab(c5_s);
+            const char* c5_e = t5 ? t5 : e;
+            while (c5_e > c5_s && (c5_e[-1] == '\r' || c5_e[-1] == ' ')) --c5_e;
+            while (c5_s < c5_e && *c5_s == ' ') ++c5_s;
+            if (c5_s >= c5_e || (c5_e - c5_s) > 63) throw BadCol5Error("invalid fragment count in column 5");
+            char buf[64];
+            const size_t n5 = static_cast<size_t>(c5_e - c5_s);
+            std::memcpy(buf, c5_s, n5);
+            buf[n5] = '\0';
+            char* endp = nullptr;
+            const double v5 = std::strtod(buf, &endp);
+            if (!endp || endp != buf + n5 || !std::isfinite(v5) || v5 <= 0.0) {
+                throw BadCol5Error("invalid fragment count in column 5");
+            }
+        }
         const std::string_view name(s, static_cast<size_t>(t1 - s));
         if (name != chrom) {
             const auto it = chroms.find(name);
@@ -1613,7 +1646,7 @@ int64_t intaglio_stream_fragments_to_bins_ex(
         const TextReader reader{cells, chroms, chrom_lengths};
         stream(frag_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, [&](const Frag& f) { sink.add(f); }); }, false);
         return sink.finish();
-    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
+    } catch (const ingest::OpenError&) { return -1; } catch (const ingest::BadCol5Error&) { return -6; } catch (const std::exception&) { return -3; }
 }
 
 int64_t intaglio_stream_fragments_to_bins(

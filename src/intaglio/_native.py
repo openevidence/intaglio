@@ -350,6 +350,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
                 c_cp, c_i64_p, c_cp,
             ]
             lib.intaglio_aligner_run_ex.restype = c_vp
+        if hasattr(lib, "intaglio_aligner_run_sc"):
+            lib.intaglio_aligner_run_sc.argtypes = [
+                c_cp, c_cp, c_i32, c_cp, c_i32, c_cp, c_i32, c_cp, c_cp,
+                c_cp, c_cp, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,
+                c_cp, c_cp, c_cp, c_cp, c_i32, c_i32, c_i64_p, c_cp,
+            ]
+            lib.intaglio_aligner_run_sc.restype = c_vp
 
     if hasattr(lib, "intaglio_aj2_block_eigs"):
         vp = ctypes.c_void_p
@@ -440,18 +447,36 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
         src_hash = h_obj.hexdigest()[:16]
         import warnings
         uid = os.getuid() if hasattr(os, "getuid") else 0
-        default_cache = Path.home() / ".cache" / "intaglio"
-        cache_dir = Path(os.environ.get("INTAGLIO_CACHE_DIR", default_cache))
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(cache_dir, 0o700)
-        except OSError:
-            pass
-        safe_cache = True
-        if hasattr(os, "getuid"):
-            st = os.stat(cache_dir)
-            if st.st_uid != uid or (st.st_mode & 0o022):
-                safe_cache = False
+        import tempfile as _tempfile
+        candidates = []
+        if os.environ.get("INTAGLIO_CACHE_DIR"):
+            candidates.append(Path(os.environ["INTAGLIO_CACHE_DIR"]))
+        else:
+            try:
+                candidates.append(Path.home() / ".cache" / "intaglio")
+            except Exception:
+                pass
+        candidates.append(Path(_tempfile.gettempdir()) / f"intaglio_cache_{uid}")
+        cache_dir = candidates[-1]
+        safe_cache = False
+        for cand in candidates:
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(cand, 0o700)
+                except OSError:
+                    pass
+                ok = True
+                if hasattr(os, "getuid"):
+                    st = os.stat(cand)
+                    if st.st_uid != uid or (st.st_mode & 0o022):
+                        ok = False
+                if ok and os.access(cand, os.W_OK | os.X_OK):
+                    cache_dir = cand
+                    safe_cache = True
+                    break
+            except OSError:
+                continue
         ext = ".dylib" if (sys.platform == "darwin" or _plat.system() == "Darwin") else ".so"
         cached_so = cache_dir / f"libintaglio_core_{src_hash}{ext}"
         lib = _try_load(cached_so) if safe_cache else None

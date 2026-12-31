@@ -47,10 +47,11 @@ from .io import (
 )
 from .linking import link_enhancers_to_genes, to_nomos_prior
 from .qc import compute_cell_qc
+from ._sidecar import load_chrm_pileup, load_snp_pileup
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.16.3"
+__version__ = "0.16.4"
 
 __all__ = [
     "Intaglio",
@@ -86,6 +87,8 @@ __all__ = [
     "detect_stream_roles",
     "align_fastqs",
     "from_fastqs",
+    "load_chrm_pileup",
+    "load_snp_pileup",
     "compute_gene_activity",
     "GeneActivityMatrix",
     "fit_tn5_bias_model",

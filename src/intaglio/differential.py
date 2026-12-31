@@ -1141,6 +1141,8 @@ def differential_accessibility(
     ``qvalue``: mean ``lfsr`` of this row and all surer ones, so ``qvalue <= alpha`` (``significant``) keeps the expected share
     of false calls below ``alpha``.
     """
+    if not (isinstance(alpha, (int, float)) and np.isfinite(alpha) and 0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite float strictly in (0, 1); got {alpha!r}.")
     from ._pbx import is_pbx_source
     if is_pbx_source(dataset):
         from .fragments import from_pbx

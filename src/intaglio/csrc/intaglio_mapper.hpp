@@ -6,6 +6,7 @@
 
 #include "intaglio_index.hpp"
 #include "intaglio_barcode.hpp"
+#include "intaglio_sidecar.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1125,6 +1126,15 @@ struct MateScratch {
         int ed;
         int from_rescue;
     };
+    struct SidecarPairSpan {
+        uint64_t r1_start = 0;
+        uint64_t r1_end = 0;
+        uint64_t r2_start = 0;
+        uint64_t r2_end = 0;
+        uint8_t r1_strand = 0;
+        uint8_t r1_ed = 0;
+        uint8_t r2_ed = 0;
+    };
     struct RawPairCand {
         int32_t contig_id;
         uint16_t votes;
@@ -1138,6 +1148,7 @@ struct MateScratch {
     std::vector<AnchorCluster> clusters_rc;   // sorted by approx_start (strand == 1)
     std::vector<AnchorCluster> top_clusters;  // top voted clusters across both strands for mate rescue
     std::vector<CandPair> pairs_buf;          // reusable pair candidates buffer (no 64-pair cap)
+    std::vector<SidecarPairSpan> pairs_sc_buf;
     std::vector<RawPairCand> raw_cands_buf;   // reusable concordant pair buffer (no 128-pair cap)
     std::vector<int> split_pref;              // reusable O(m) split-indel prefix mismatch array
     PackedQuery pq_fwd;
@@ -1510,8 +1521,20 @@ struct PairAlignResult {
     uint64_t frag_end = 0;    // contig-relative 0-based exclusive
     int mapq = 0;
     int total_ed = 999999;
+    uint64_t pre_frag_start = 0;
+    uint64_t pre_frag_end = 0;
+    uint64_t r1_ref_start = 0;
+    uint64_t r1_ref_end = 0;
+    uint64_t r2_ref_start = 0;
+    uint64_t r2_ref_end = 0;
+    uint16_t l1_used = 0;
+    uint16_t l2_used = 0;
+    uint8_t r1_strand = 0;
+    uint8_t r1_ed = 0;
+    uint8_t r2_ed = 0;
 };
 
+template <bool CaptureSidecar = false>
 inline PairAlignResult align_read_pair(
     const MappedIndex& idx,
     const char* r1_seq, int r1_len,
@@ -1549,10 +1572,15 @@ inline PairAlignResult align_read_pair(
     );
     auto& pairs = sc1.pairs_buf;
     pairs.clear();
+    auto& pairs_sc = sc1.pairs_sc_buf;
+    if constexpr (CaptureSidecar) pairs_sc.clear();
 
-    auto add_pair = [&](int32_t cid, uint64_t ts, uint64_t te, int ed, int from_r) -> bool {
+    auto add_pair = [&](
+        int32_t cid, uint64_t ts, uint64_t te, int ed, int from_r,
+        uint64_t r1s, uint64_t r1e, uint64_t r2s, uint64_t r2e,
+        uint8_t r1_str, int ed1, int ed2
+    ) -> bool {
         if (te <= ts || (te - ts) > eff_max_insert) return false;
-        // Merge duplicate evaluations of the same genomic locus (within +-50 bp)
         for (size_t i = 0; i < pairs.size(); ++i) {
             if (pairs[i].contig_id == cid &&
                 ts + 50ULL >= pairs[i].t_start && pairs[i].t_start + 50ULL >= ts) {
@@ -1562,6 +1590,9 @@ inline PairAlignResult align_read_pair(
                     pairs[i].t_end = te;
                     pairs[i].ed = ed;
                     pairs[i].from_rescue = from_r;
+                    if constexpr (CaptureSidecar) {
+                        pairs_sc[i] = {r1s, r1e, r2s, r2e, r1_str, static_cast<uint8_t>(std::clamp(ed1, 0, 255)), static_cast<uint8_t>(std::clamp(ed2, 0, 255))};
+                    }
                 } else if (ed == pairs[i].ed && from_r == 0) {
                     pairs[i].from_rescue = 0;
                 }
@@ -1569,6 +1600,9 @@ inline PairAlignResult align_read_pair(
             }
         }
         pairs.push_back({cid, ts, te, ed, from_r});
+        if constexpr (CaptureSidecar) {
+            pairs_sc.push_back({r1s, r1e, r2s, r2e, r1_str, static_cast<uint8_t>(std::clamp(ed1, 0, 255)), static_cast<uint8_t>(std::clamp(ed2, 0, 255))});
+        }
         return true;
     };
 
@@ -1634,7 +1668,9 @@ inline PairAlignResult align_read_pair(
         }
         if (vr.ref_end > vf.ref_start && (vr.ref_end - vf.ref_start) <= eff_max_insert) {
             const int ed = vf.ed + vr.ed;
-            const bool new_locus = add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed, 0);
+            const bool new_locus = rc.is_fr
+                ? add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed, 0, vf.ref_start, vf.ref_end, vr.ref_start, vr.ref_end, 0U, vf.ed, vr.ed)
+                : add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed, 0, vr.ref_start, vr.ref_end, vf.ref_start, vf.ref_end, 1U, vr.ed, vf.ed);
             if (ed == 0 && new_locus && ++exact_ties >= 2 && min_mapq >= 10) {
                 return out;
             }
@@ -1672,7 +1708,7 @@ inline PairAlignResult align_read_pair(
                 const uint64_t ts = (c1.strand == 0U) ? vh1.ref_start : vh2.ref_start;
                 const uint64_t te = (c1.strand == 0U) ? vh2.ref_end : vh1.ref_end;
                 const int ed = vh1.ed + vh2.ed;
-                const bool nl = add_pair(c1.contig_id, ts, te, ed, 1);
+                const bool nl = add_pair(c1.contig_id, ts, te, ed, 1, vh1.ref_start, vh1.ref_end, vh2.ref_start, vh2.ref_end, c1.strand, vh1.ed, vh2.ed);
                 if (ed == 0 && nl && ++exact_ties >= 2 && min_mapq >= 10) return out;
             }
         }
@@ -1699,7 +1735,7 @@ inline PairAlignResult align_read_pair(
                 const uint64_t ts = (c2.strand == 0U) ? vh2.ref_start : vh1.ref_start;
                 const uint64_t te = (c2.strand == 0U) ? vh1.ref_end : vh2.ref_end;
                 const int ed = vh1.ed + vh2.ed;
-                const bool nl = add_pair(c2.contig_id, ts, te, ed, 2);
+                const bool nl = add_pair(c2.contig_id, ts, te, ed, 2, vh1.ref_start, vh1.ref_end, vh2.ref_start, vh2.ref_end, c2.strand ^ 1U, vh1.ed, vh2.ed);
                 if (ed == 0 && nl && ++exact_ties >= 2 && min_mapq >= 10) return out;
             }
         }
@@ -1886,6 +1922,20 @@ inline PairAlignResult align_read_pair(
     out.frag_end = static_cast<uint64_t>(rel_e);
     out.mapq = mapq;
     out.total_ed = best_ed;
+    if constexpr (CaptureSidecar) {
+        const auto& sp = pairs_sc[static_cast<size_t>(best_idx)];
+        out.pre_frag_start = pairs[best_idx].t_start - ci.offset;
+        out.pre_frag_end = pairs[best_idx].t_end - ci.offset;
+        out.r1_ref_start = sp.r1_start;
+        out.r1_ref_end = sp.r1_end;
+        out.r2_ref_start = sp.r2_start;
+        out.r2_ref_end = sp.r2_end;
+        out.l1_used = static_cast<uint16_t>(l1);
+        out.l2_used = static_cast<uint16_t>(l2);
+        out.r1_strand = sp.r1_strand;
+        out.r1_ed = sp.r1_ed;
+        out.r2_ed = sp.r2_ed;
+    }
     return out;
 }
 
@@ -2191,6 +2241,11 @@ struct AlignConfig {
     bool strict_barcode_qc = false;
     int threads = 0;
     std::string barcode_suffix = "auto";  // "auto" -> "-1" on bundled 10x whitelists, "" otherwise
+    std::string chrm_pileup_raw_path;
+    std::string snp_bed_path;
+    std::string snp_pileup_raw_path;
+    int sidecar_min_mapq = 20;
+    int sidecar_min_baseq = 20;
 };
 
 struct AlignSummary {
@@ -2219,6 +2274,8 @@ struct AlignSummary {
     std::vector<uint64_t> direct_cell_mito_nfrag;
     std::vector<uint64_t> direct_cell_nfr_nfrag;
     std::vector<uint64_t> direct_cell_mono_nfrag;
+    ChrMPileupStats chrm_stats;
+    SnpPileupStats snp_stats;
 };
 
 // Blind stream-role identification when caller provides 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) unordered FASTQ paths
@@ -2505,6 +2562,107 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
     const bool write_direct = !cfg.direct_shard_dir.empty();
     static constexpr uint32_t ORG_EXCL_BIT = 0x80000000U;
 
+    const bool want_chrm_sc = !cfg.chrm_pileup_raw_path.empty();
+    const bool want_snp_sc = (!cfg.snp_bed_path.empty() && !cfg.snp_pileup_raw_path.empty());
+    const bool sidecar_on = (want_chrm_sc || want_snp_sc);
+    const int sc_min_mapq = std::max(0, cfg.sidecar_min_mapq);
+    const int sc_min_baseq = std::max(0, cfg.sidecar_min_baseq);
+    ChrMPileupCollector chrm_col;
+    SnpBedIndex snp_idx;
+    SnpPileupCollector snp_col;
+    std::vector<uint8_t> is_org_pileup(n_contigs, 0U);
+    if (want_chrm_sc) {
+        for (uint32_t c = 0; c < n_contigs; ++c) {
+            if (is_organelle_contig_for_pileup(contigs[c])) is_org_pileup[c] = 1U;
+        }
+        chrm_col.init(cfg.chrm_pileup_raw_path, sc_min_mapq, sc_min_baseq, spill_base);
+    }
+    if (want_snp_sc) {
+        snp_idx.load(cfg.snp_bed_path, idx);
+        snp_col.init(cfg.snp_pileup_raw_path, sc_min_mapq, sc_min_baseq);
+    }
+    struct SidecarThreadBuf {
+        std::vector<OrgPairRecord> chrm_recs;
+        std::vector<SnpObs> snp_obs;
+        std::vector<std::string> chrm_nonwl;
+        std::vector<std::string> snp_nonwl;
+        std::vector<std::pair<uint32_t, AmbigCand>> chrm_ambigs;
+        std::vector<std::pair<uint32_t, AmbigCand>> snp_ambigs;
+        void clear() {
+            chrm_recs.clear(); snp_obs.clear();
+            chrm_nonwl.clear(); snp_nonwl.clear();
+            chrm_ambigs.clear(); snp_ambigs.clear();
+        }
+    };
+    std::vector<SidecarThreadBuf> tl_sc(sidecar_on ? static_cast<size_t>(n_threads) : 0U);
+    std::vector<AmbigCand> sc_ambig_table;
+    std::vector<std::string> sc_nonwl_bcs;
+    std::unordered_map<std::string, uint32_t> sc_nonwl_map;
+    auto record_sidecar_hit = [&](
+        SidecarThreadBuf& scb,
+        const PairAlignResult& aln,
+        uint32_t raw_cid,
+        const char* r1s, const char* r1q, int r1ql,
+        const char* r2s, const char* r2q, int r2ql,
+        const BcExtractResult* bc_wl_ptr,
+        const std::string* nonwl_bc_ptr
+    ) __attribute__((noinline)) {
+        if (want_chrm_sc && is_org_pileup[raw_cid] != 0U) {
+            OrgPairRecord rec{};
+            rec.contig_id = raw_cid;
+            rec.frag_start = static_cast<uint32_t>(aln.pre_frag_start);
+            rec.frag_end = static_cast<uint32_t>(aln.pre_frag_end);
+            rec.r1_ref_start = aln.r1_ref_start;
+            rec.r1_ref_end = aln.r1_ref_end;
+            rec.r2_ref_start = aln.r2_ref_start;
+            rec.r2_ref_end = aln.r2_ref_end;
+            rec.l1 = aln.l1_used;
+            rec.l2 = aln.l2_used;
+            rec.r1_strand = aln.r1_strand;
+            rec.r1_ed = aln.r1_ed;
+            rec.r2_ed = aln.r2_ed;
+            rec.mapq = static_cast<uint8_t>(std::clamp(aln.mapq, 0, 255));
+            uint32_t q1 = 0, q2 = 0;
+            uint64_t h1 = 0, h2 = 0;
+            pack_mate_fwd_nibbles(r1s, static_cast<int>(aln.l1_used), r1q, r1ql, aln.r1_strand, sc_min_baseq, rec.r1_nibs, q1, h1);
+            pack_mate_fwd_nibbles(r2s, static_cast<int>(aln.l2_used), r2q, r2ql, static_cast<uint8_t>(aln.r1_strand ^ 1U), sc_min_baseq, rec.r2_nibs, q2, h2);
+            rec.qsum = q1 + q2;
+            rec.seq_hash = h1 ^ (h2 * 0x9e3779b97f4a7c15ULL);
+            if (nonwl_bc_ptr != nullptr) {
+                scb.chrm_nonwl.push_back(*nonwl_bc_ptr);
+            } else if (bc_wl_ptr != nullptr) {
+                if (bc_wl_ptr->wl_id >= 0) {
+                    rec.bc_id = static_cast<uint32_t>(bc_wl_ptr->wl_id);
+                } else {
+                    AmbigCand ac{};
+                    ac.n_cands = bc_wl_ptr->n_cands;
+                    for (int j = 0; j < 4; ++j) { ac.ids[j] = bc_wl_ptr->cand_ids[j]; ac.quals[j] = bc_wl_ptr->cand_quals[j]; }
+                    scb.chrm_ambigs.emplace_back(static_cast<uint32_t>(scb.chrm_recs.size()), ac);
+                    rec.bc_id = 0x80000000U;
+                }
+            }
+            scb.chrm_recs.push_back(std::move(rec));
+        }
+        if (want_snp_sc && snp_idx.loaded()) {
+            const uint64_t coff = contigs[raw_cid].offset;
+            const size_t obs_before = scb.snp_obs.size();
+            const uint32_t s_bc = (bc_wl_ptr && bc_wl_ptr->wl_id >= 0) ? static_cast<uint32_t>(bc_wl_ptr->wl_id) : (bc_wl_ptr ? 0x80000000U : 0U);
+            const uint8_t mq_u8 = static_cast<uint8_t>(std::clamp(aln.mapq, 0, 255));
+            snp_idx.collect_mate_snps(idx, raw_cid, coff, aln.r1_ref_start, aln.r1_ref_end, aln.r1_strand, aln.r1_ed, r1s, static_cast<int>(aln.l1_used), r1q, r1ql, sc_min_baseq, s_bc, static_cast<uint32_t>(aln.pre_frag_start), static_cast<uint32_t>(aln.pre_frag_end), mq_u8, scb.snp_obs);
+            snp_idx.collect_mate_snps(idx, raw_cid, coff, aln.r2_ref_start, aln.r2_ref_end, static_cast<uint8_t>(aln.r1_strand ^ 1U), aln.r2_ed, r2s, static_cast<int>(aln.l2_used), r2q, r2ql, sc_min_baseq, s_bc, static_cast<uint32_t>(aln.pre_frag_start), static_cast<uint32_t>(aln.pre_frag_end), mq_u8, scb.snp_obs);
+            if (nonwl_bc_ptr != nullptr) {
+                for (size_t oi = obs_before; oi < scb.snp_obs.size(); ++oi) scb.snp_nonwl.push_back(*nonwl_bc_ptr);
+            } else if (bc_wl_ptr && bc_wl_ptr->wl_id < 0 && scb.snp_obs.size() > obs_before) {
+                AmbigCand ac{};
+                ac.n_cands = bc_wl_ptr->n_cands;
+                for (int j = 0; j < 4; ++j) { ac.ids[j] = bc_wl_ptr->cand_ids[j]; ac.quals[j] = bc_wl_ptr->cand_quals[j]; }
+                for (size_t oi = obs_before; oi < scb.snp_obs.size(); ++oi) {
+                    scb.snp_ambigs.emplace_back(static_cast<uint32_t>(oi), ac);
+                }
+            }
+        }
+    };
+
     // Phase B: Stream FASTQ batches (parallel BGZF inflate OR async double-buffered prefetch)
     //          + align & scatter in parallel across all OpenMP threads
     FastqReader r1_reader(cfg.r1_paths);
@@ -2648,8 +2806,13 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             if (fast_scatter) {
                 for (int t = 0; t < n_threads; ++t) tl_out[static_cast<size_t>(t)].clear();
             }
+            if (sidecar_on) {
+                for (int t = 0; t < n_threads; ++t) tl_sc[static_cast<size_t>(t)].clear();
+            }
 
             std::exception_ptr align_err = nullptr;
+            std::atomic<bool> has_align_err{false};
+            const int eff_sc_min_mapq = std::min(cfg.min_mapq, sc_min_mapq);
 #ifdef _OPENMP
             #pragma omp parallel num_threads(n_threads) reduction(+:batch_bc_exact,batch_bc_corr,batch_bc_rej,batch_mapped)
 #endif
@@ -2667,7 +2830,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 #pragma omp for schedule(dynamic, 256)
 #endif
                 for (size_t i = 0; i < n1; ++i) {
-                    if (align_err) continue;
+                    if (has_align_err.load(std::memory_order_relaxed)) continue;
                     try {
                         if (fast_scatter) {
                             BcExtractResult bc_wl{};
@@ -2684,23 +2847,30 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                                 if (bc_wl.is_exact) ++batch_bc_exact;
                                 else ++batch_bc_corr;
                             }
-                            auto aln = align_read_pair(
-                                idx,
-                                cur_r1.seq_data(i), cur_r1.seq_size(i),
-                                cur_r2.seq_data(i), cur_r2.seq_size(i),
-                                cfg.max_insert, cfg.min_mapq, cfg.tn5_shift,
-                                sc1, sc2,
-                                cur_r1.qual_data(i), cur_r1.qual_size(i),
-                                cur_r2.qual_data(i), cur_r2.qual_size(i)
-                            );
+                            const auto aln = sidecar_on
+                                ? align_read_pair<true>(
+                                    idx, cur_r1.seq_data(i), cur_r1.seq_size(i), cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                    cfg.max_insert, eff_sc_min_mapq, cfg.tn5_shift, sc1, sc2,
+                                    cur_r1.qual_data(i), cur_r1.qual_size(i), cur_r2.qual_data(i), cur_r2.qual_size(i))
+                                : align_read_pair<false>(
+                                    idx, cur_r1.seq_data(i), cur_r1.seq_size(i), cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                    cfg.max_insert, cfg.min_mapq, cfg.tn5_shift, sc1, sc2,
+                                    cur_r1.qual_data(i), cur_r1.qual_size(i), cur_r2.qual_data(i), cur_r2.qual_size(i));
                             if (!aln.mapped) continue;
                             const bool is_org = (contigs[static_cast<size_t>(aln.contig_id)].is_organelle != 0U);
+                            const uint32_t raw_cid = static_cast<uint32_t>(aln.contig_id);
+                            if (sidecar_on && aln.mapq >= sc_min_mapq) {
+                                record_sidecar_hit(tl_sc[static_cast<size_t>(tid)], aln, raw_cid,
+                                    cur_r1.seq_data(i), cur_r1.qual_data(i), cur_r1.qual_size(i),
+                                    cur_r2.seq_data(i), cur_r2.qual_data(i), cur_r2.qual_size(i),
+                                    use_wl ? &bc_wl : nullptr, nullptr);
+                            }
+                            if (aln.mapq < cfg.min_mapq) continue;
                             if (cfg.exclude_organelle && is_org) {
                                 if (!write_direct) continue;
                             } else {
                                 ++batch_mapped;
                             }
-                            const uint32_t raw_cid = static_cast<uint32_t>(aln.contig_id);
                             const uint32_t stored_cid = (cfg.exclude_organelle && is_org) ? (raw_cid | ORG_EXCL_BIT) : raw_cid;
                             uint32_t bc_id = 0U;
                             if (use_wl) {
@@ -2736,22 +2906,30 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                                 continue;
                             }
                             ++batch_bc_exact;
-                            auto aln = align_read_pair(
-                                idx,
-                                cur_r1.seq_data(i), cur_r1.seq_size(i),
-                                cur_r2.seq_data(i), cur_r2.seq_size(i),
-                                cfg.max_insert, cfg.min_mapq, cfg.tn5_shift,
-                                sc1, sc2,
-                                cur_r1.qual_data(i), cur_r1.qual_size(i),
-                                cur_r2.qual_data(i), cur_r2.qual_size(i)
-                            );
+                            const auto aln = sidecar_on
+                                ? align_read_pair<true>(
+                                    idx, cur_r1.seq_data(i), cur_r1.seq_size(i), cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                    cfg.max_insert, eff_sc_min_mapq, cfg.tn5_shift, sc1, sc2,
+                                    cur_r1.qual_data(i), cur_r1.qual_size(i), cur_r2.qual_data(i), cur_r2.qual_size(i))
+                                : align_read_pair<false>(
+                                    idx, cur_r1.seq_data(i), cur_r1.seq_size(i), cur_r2.seq_data(i), cur_r2.seq_size(i),
+                                    cfg.max_insert, cfg.min_mapq, cfg.tn5_shift, sc1, sc2,
+                                    cur_r1.qual_data(i), cur_r1.qual_size(i), cur_r2.qual_data(i), cur_r2.qual_size(i));
                             if (!aln.mapped) continue;
                             const bool is_org = (contigs[static_cast<size_t>(aln.contig_id)].is_organelle != 0U);
+                            const uint32_t raw_cid = static_cast<uint32_t>(aln.contig_id);
+                            if (sidecar_on && aln.mapq >= sc_min_mapq) {
+                                record_sidecar_hit(tl_sc[static_cast<size_t>(tid)], aln, raw_cid,
+                                    cur_r1.seq_data(i), cur_r1.qual_data(i), cur_r1.qual_size(i),
+                                    cur_r2.seq_data(i), cur_r2.qual_data(i), cur_r2.qual_size(i),
+                                    nullptr, &br.bc_str);
+                            }
+                            if (aln.mapq < cfg.min_mapq) continue;
                             if (cfg.exclude_organelle && is_org) {
                                 if (!write_direct) continue;
-                                br.chrom_id = static_cast<uint32_t>(aln.contig_id) | ORG_EXCL_BIT;
+                                br.chrom_id = raw_cid | ORG_EXCL_BIT;
                             } else {
-                                br.chrom_id = static_cast<uint32_t>(aln.contig_id);
+                                br.chrom_id = raw_cid;
                                 ++batch_mapped;
                             }
                             br.valid = true;
@@ -2762,7 +2940,7 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
 #ifdef _OPENMP
                         #pragma omp critical
 #endif
-                        if (!align_err) align_err = std::current_exception();
+                        { if (!align_err) align_err = std::current_exception(); has_align_err.store(true, std::memory_order_relaxed); }
                     }
                 }
             }
@@ -2937,6 +3115,48 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                 }
             }
 
+            if (sidecar_on) {
+                auto intern_sc_bc = [&](const std::string& s) -> uint32_t {
+                    auto it = sc_nonwl_map.find(s);
+                    if (it != sc_nonwl_map.end()) return it->second;
+                    const uint32_t nid = static_cast<uint32_t>(sc_nonwl_bcs.size());
+                    sc_nonwl_map.emplace(s, nid);
+                    sc_nonwl_bcs.push_back(s);
+                    return nid;
+                };
+                for (int t = 0; t < n_threads; ++t) {
+                    auto& scb = tl_sc[static_cast<size_t>(t)];
+                    if (want_chrm_sc && !scb.chrm_recs.empty()) {
+                        if (fast_scatter) {
+                            for (const auto& ap : scb.chrm_ambigs) {
+                                const uint32_t aidx = static_cast<uint32_t>(sc_ambig_table.size());
+                                sc_ambig_table.push_back(ap.second);
+                                scb.chrm_recs[ap.first].bc_id = 0x80000000U | aidx;
+                            }
+                        } else {
+                            for (size_t k = 0; k < scb.chrm_recs.size(); ++k) {
+                                scb.chrm_recs[k].bc_id = intern_sc_bc(scb.chrm_nonwl[k]);
+                            }
+                        }
+                        for (auto& rec : scb.chrm_recs) chrm_col.add(std::move(rec));
+                    }
+                    if (want_snp_sc && !scb.snp_obs.empty()) {
+                        if (fast_scatter) {
+                            for (const auto& ap : scb.snp_ambigs) {
+                                const uint32_t aidx = static_cast<uint32_t>(sc_ambig_table.size());
+                                sc_ambig_table.push_back(ap.second);
+                                scb.snp_obs[ap.first].bc_id = 0x80000000U | aidx;
+                            }
+                        } else {
+                            for (size_t k = 0; k < scb.snp_obs.size(); ++k) {
+                                scb.snp_obs[k].bc_id = intern_sc_bc(scb.snp_nonwl[k]);
+                            }
+                        }
+                        snp_col.append(scb.snp_obs);
+                    }
+                    scb.clear();
+                }
+            }
             if (inmem_frags >= MAX_INMEM_FRAGS) {
                 flush_all_to_spill();
             }
@@ -2990,6 +3210,21 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
             resolved_ambig[i] = resolve_ambiguous_wl_barcode(
                 ambig_table[i].ids, ambig_table[i].quals, ambig_table[i].n_cands, global_wl_counts
             );
+        }
+        if (sidecar_on) {
+            std::vector<SidecarThreadBuf>().swap(tl_sc);
+            std::vector<int32_t> sc_resolved_ambig(sc_ambig_table.size(), -1);
+            for (size_t i = 0; i < sc_ambig_table.size(); ++i) {
+                sc_resolved_ambig[i] = resolve_ambiguous_wl_barcode(
+                    sc_ambig_table[i].ids, sc_ambig_table[i].quals, sc_ambig_table[i].n_cands, global_wl_counts
+                );
+            }
+            if (want_chrm_sc) {
+                summary.chrm_stats = chrm_col.finalize(idx, use_wl, has_cb, active_wl, sc_nonwl_bcs, sc_resolved_ambig, effective_suffix);
+            }
+            if (want_snp_sc) {
+                summary.snp_stats = snp_col.finalize(idx, snp_idx, use_wl, has_cb, active_wl, sc_nonwl_bcs, sc_resolved_ambig, effective_suffix);
+            }
         }
 
         // Prepare output fragments file (native BGZF + companion .tbi if ends with .gz, else plain TSV)

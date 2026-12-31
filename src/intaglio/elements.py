@@ -144,9 +144,10 @@ class _Genome:
     """The sequence of a genome, as ``openness.Survey`` asks for it: from several threads at a time."""
 
     def __init__(self, path: str):
-        import pyfaidx
-        self.fasta, self.lock = pyfaidx.Fasta(path, sequence_always_upper=True), threading.Lock()
-        self.path, self.plain = path, not path.lower().endswith((".gz", ".bgz", ".bgzf"))
+        from ._fasta import open_fasta
+        self.fasta, self.lock = open_fasta(path, sequence_always_upper=True), threading.Lock()
+        self.path = path
+        self.plain = (not path.lower().endswith((".gz", ".bgz", ".bgzf"))) and hasattr(self.fasta, "faidx")
 
     def read(self, chrom: str, start: int, end: int) -> np.ndarray:
         """The letters from ``start`` to ``end``; N outside the chromosome, or if it is not in the file."""
@@ -277,6 +278,11 @@ def _open_places(dataset: ChromatinDataset, cell_mask: Optional[np.ndarray], alp
     df["fold_enrichment"] = p["count"] / p["expected"]
     df["score"] = df["z_glr"] = np.sqrt(2.0 * p["strength"] / survey.dispersion)
     df["qvalue"], df["significant"] = p["qvalue"], p["qvalue"] <= alpha
+    df["summit_offset"] = np.clip(
+        p["best"].to_numpy(dtype=np.int64) * BIN_BP + (BIN_BP // 2) - df["start"].to_numpy(dtype=np.int64),
+        0,
+        np.maximum(df["width_bp"].to_numpy(dtype=np.int64) - 1, 0),
+    )
     df = df.sort_values(by=["significant", "qvalue", "score", "chrom", "start"], ascending=[False, True, False, True, True]).reset_index(drop=True)
     dataset._last_open_places = asked, df
     del survey, tracks, p
@@ -300,6 +306,8 @@ def call_accessible_elements(
     shows in such surroundings and of such a sequence (``openness.py``). ``qvalue`` is the false discovery rate,
     ``score`` the evidence in standard deviations. Tile matrices carry no fragments, so there counts decide alone.
     """
+    if not (isinstance(alpha, (int, float)) and np.isfinite(alpha) and 0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite float strictly in (0, 1); got {alpha!r}.")
     cols_out = ELEMENT_COLUMNS
     if dataset.shard_dir is not None and len(dataset.chroms) > 0:
         df = _open_places(dataset, cell_mask, alpha)
@@ -327,7 +335,11 @@ def call_accessible_elements(
     if inv_fano_el < 1.0 - 1e-9:
         leaf_cnt = leaf_cnt * inv_fano_el
     if float(leaf_cnt.sum()) < 3.0:
-        return pd.DataFrame(columns=cols_out)
+        empty_df = pd.DataFrame(columns=cols_out)
+        if out_narrowpeak is not None:
+            from .export import export_narrowpeak
+            export_narrowpeak(empty_df, out_narrowpeak, chrom_order=dataset.chroms)
+        return empty_df
 
     base_step = max(1, int(dataset.physics.leaf_bp))
     min_w_bp = int(min_width_bp) if min_width_bp is not None else max(base_step, int(dataset.physics.nfr_upper_bp))
@@ -490,7 +502,11 @@ def call_accessible_elements(
                 recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
 
     if not recs:
-        return pd.DataFrame(columns=cols_out)
+        empty_df = pd.DataFrame(columns=cols_out)
+        if out_narrowpeak is not None:
+            from .export import export_narrowpeak
+            export_narrowpeak(empty_df, out_narrowpeak, chrom_order=dataset.chroms)
+        return empty_df
 
     df = pd.DataFrame(recs, columns=cols_out[:9])
     # Exact one-sided p-value from Dumbgen-Spokoiny calibrated multiscale score
