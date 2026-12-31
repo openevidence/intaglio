@@ -1,5 +1,7 @@
 # INTAGLIO
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 INTAGLIO is a single-cell and bulk ATAC-seq analysis library that goes from raw FASTQ reads or fragment files to embeddings, open chromatin regions, differential accessibility, transcription factor footprints, and enhancer-to-gene links without calling peaks first or tuning parameters.
 
 ![Single-cell chromatin embedding and depth invariance](figures/fig1_embedding_depth_invariance.png)
